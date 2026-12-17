@@ -1,0 +1,64 @@
+# Books for `trading-lab live init --books FILE`. Re-running init skips books that exist
+# (a book's parameters are frozen; make a new book id for a new variant).
+#
+# [strategies.<id>]   title, description, module, research_ref (folder under results/)
+# [[books]]           id ([a-z0-9]{2,12}, prefix of order ids), strategy, title, symbols, mode (shadow | paper),
+#                     capital, max_leverage, max_daily_loss_pct, max_orders_per_day, note, [books.params]
+
+[strategies.noise_area_momentum]
+title = "Noise-area intraday momentum"
+description = "Zarattini, Aziz and Barbon (2024): trade breakouts of the noise area around the open, checked every 30 minutes; vwap variant trails with the session VWAP. Flat at the close."
+module = "trading_lab.strategies.noise_area_momentum"
+research_ref = "intraday/noise_area_momentum"
+
+[strategies.vwap_trend]
+title = "VWAP trend (1 min)"
+description = "Zarattini and Aziz (2023): long above the session VWAP, short below, on 1-minute closes. Flat at the close."
+module = "trading_lab.strategies.vwap_trend"
+research_ref = "fast_etf/vwap_trend"
+
+[strategies.rsi_scalp]
+title = "RSI(14) scalp"
+description = "RSI(14): long below 30, short above 70, exit at 50. Flat at the close."
+module = "trading_lab.strategies.rsi_scalp"
+research_ref = "fast_etf/rsi_scalp"
+
+[[books]]
+id = "namqqq"
+strategy = "noise_area_momentum"
+title = "Noise area momentum, VWAP stop, QQQ 1x"
+symbols = ["QQQ"]
+mode = "paper"
+capital = 40000
+max_leverage = 1.0
+max_daily_loss_pct = 3.0
+max_orders_per_day = 20
+[books.params]
+variant = "vwap"
+leverage = 1.0
+
+[[books]]
+id = "vwapspy"
+strategy = "vwap_trend"
+title = "VWAP trend 1 min, SPY 1x"
+symbols = ["SPY"]
+mode = "paper"
+capital = 30000
+max_leverage = 1.0
+max_daily_loss_pct = 3.0
+max_orders_per_day = 200
+[books.params]
+variant = "1min"
+
+[[books]]
+id = "rsiiwm"
+strategy = "rsi_scalp"
+title = "RSI(14) scalp 5 min, IWM 1x"
+symbols = ["IWM"]
+mode = "paper"
+capital = 30000
+max_leverage = 1.0
+max_daily_loss_pct = 3.0
+max_orders_per_day = 100
+[books.params]
+variant = "5min"

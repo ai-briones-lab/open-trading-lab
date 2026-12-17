@@ -1,0 +1,16 @@
+[package]
+name = "tl-engine"
+version = "0.1.0"
+edition = "2021"
+description = "Replays trades and quotes as if they arrived live: one event path for backtest, shadow and live"
+publish = false
+
+[dependencies]
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap"] }
+arrow-array = "60"
+arrow-schema = "60"
+rayon = "1"
+serde_json = "1"
+
+[profile.release]
+debug = 1
