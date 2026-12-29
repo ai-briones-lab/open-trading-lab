@@ -1,0 +1,6 @@
+{
+  "strategy": "rsi_scalp", "tickers": ["IWM"], "first": "2016-01-04", "last": "2025-12-31",
+  "bars": "bars/1Min/raw", "announced": "corporate_actions", "sessions": "reference/market_days.csv",
+  "dollars": 100000, "share": 1.0, "delay_ms": 0, "costs": [0, 1, 2],
+  "variants": {"5min": {"minutes": 5}}
+}

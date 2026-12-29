@@ -4,7 +4,9 @@
 //!
 //! The feed merges all files of a day in the order of `Event::key`; rows of equal key keep their order in the file.
 //! Files are read in batches, never whole. A file whose times go backwards stops the run with its path.
-//! Days from 2026-01-01 on are the holdout and are refused.
+//! Days from `HOLDOUT_FROM` on are the holdout and are refused, but for a delayed book (`Permit`).
+use crate::barfeed::Permit;
+use crate::calendar::Day;
 use crate::feed::{classify, quote_size_unit, Feed};
 use crate::types::*;
 use arrow_array::{Array, Float64Array, Int64Array, LargeStringArray, RecordBatch, StringArray};
@@ -19,6 +21,8 @@ use std::path::{Path, PathBuf};
 /// The halts file gives times cut to the second. An event stamped with the start of its second would be known up to a
 /// second before it happened, so halts and resumes take effect at the end of it.
 const HALT_STAMP: Ts = SEC;
+/// Two lists stamp the same halt at most so far apart: one of them to the second.
+const SAME_HALT: u64 = 2 * SEC as u64;
 
 /// First day of the holdout: never read.
 pub const HOLDOUT_FROM: &str = "2026-01-01";
@@ -33,47 +37,11 @@ pub(crate) fn refuse_holdout(date: &str) -> Res<()> {
     Ok(())
 }
 
-// ---- calendar: New York time without a time zone library
-
-/// Days since 1970-01-01 of a civil date (proleptic Gregorian).
-fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = y.div_euclid(400);
-    let yoe = y - era * 400;
-    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146097 + doe - 719468
-}
-
-fn parse_date(date: &str) -> Res<(i64, i64, i64)> {
-    let p: Vec<i64> = date.split('-').filter_map(|x| x.parse().ok()).collect();
-    match p[..] {
-        [y, m, d] if date.len() == 10 => Ok((y, m, d)),
-        _ => Err(format!("not a date YYYY-MM-DD: {date:?}")),
-    }
-}
-
-/// Day of month of the `n`-th Sunday (1-based) of a month.
-fn nth_sunday(y: i64, m: i64, n: i64) -> i64 {
-    let first = days_from_civil(y, m, 1);
-    let weekday = (first + 4).rem_euclid(7); // 1970-01-01 was a Thursday; 0 = Sunday
-    1 + (7 - weekday) % 7 + 7 * (n - 1)
-}
-
-/// Hours New York is behind UTC on that date at 04:00 to 20:00 local (rules since 2007: daylight saving from the
-/// second Sunday of March to the first Sunday of November; markets are closed on both Sundays).
-pub fn ny_offset_hours(date: &str) -> Res<i64> {
-    let (y, m, d) = parse_date(date)?;
-    let after_start = (m, d) >= (3, nth_sunday(y, 3, 2));
-    let before_end = (m, d) < (11, nth_sunday(y, 11, 1));
-    Ok(if after_start && before_end { 4 } else { 5 })
-}
+// ---- times of a day given as text
 
 /// UTC nanoseconds of `minute` minutes after midnight New York on `date`.
 pub fn ny_minute(date: &str, minute: i64) -> Res<Ts> {
-    let (y, m, d) = parse_date(date)?;
-    let midnight_utc = days_from_civil(y, m, d) * 86_400 * SEC;
-    Ok(midnight_utc + minute * 60 * SEC + ny_offset_hours(date)? * 3600 * SEC)
+    Ok(Day::parse(date)?.at(minute))
 }
 
 /// The replayed window of a day: 04:00 to 20:00 New York.
@@ -89,12 +57,16 @@ pub(crate) fn col<'a>(b: &'a RecordBatch, name: &str) -> &'a dyn Array {
 
 /// Time column in ns, whatever the unit stored.
 pub(crate) fn times_ns(a: &dyn Array) -> Vec<Ts> {
+    times(a).unwrap_or_else(|e| panic!("{e}"))
+}
+
+pub(crate) fn times(a: &dyn Array) -> Res<Vec<Ts>> {
     if let Some(x) = a.as_any().downcast_ref::<TimestampNanosecondArray>() {
-        x.values().to_vec()
+        Ok(x.values().to_vec())
     } else if let Some(x) = a.as_any().downcast_ref::<TimestampMicrosecondArray>() {
-        x.values().iter().map(|v| v * 1000).collect()
+        Ok(x.values().iter().map(|v| v * 1000).collect())
     } else {
-        panic!("time column of type {:?}", a.data_type())
+        Err(format!("time column of type {:?}", a.data_type()))
     }
 }
 
@@ -228,7 +200,7 @@ impl Stream {
                     };
                     if p[i] <= 0.0 || s[i] <= 0 {
                         self.bad_prints += 1;
-                        if class == TradeClass::Regular {
+                        if class.at_market() {
                             class = TradeClass::Special;
                         }
                     }
@@ -248,7 +220,7 @@ impl Stream {
 
 // ---- names and halts
 
-/// The names of each held day, sorted by symbol, from the list. Holdout days are refused.
+/// The names of each held day, sorted by symbol, from the scanner list. Holdout days are refused.
 pub fn load_days(data: &Path) -> Res<Vec<(String, Vec<Name>)>> {
     let path = data.join("events/ticks_full_list.parquet");
     let (r, _) = open_reader(&path, &["symbol", "date", "t_active"], 1 << 16)?.ok_or(format!("{} missing", path.display()))?;
@@ -279,32 +251,33 @@ pub fn load_days(data: &Path) -> Res<Vec<(String, Vec<Name>)>> {
 
 /// `YYYY-MM-DD` of a UTC timestamp (the list stores dates as midnight).
 pub(crate) fn civil_from_ns(ns: Ts) -> String {
-    let z = ns.div_euclid(86_400 * SEC) + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z - era * 146097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    format!("{y:04}-{m:02}-{d:02}")
+    Day(ns.div_euclid(86_400 * SEC) as i32).to_string()
 }
 
 /// Halts of all names: (symbol, halt, resume if known), times as they take effect (`HALT_STAMP`).
+#[derive(Default)]
 pub struct Halts(HashMap<String, Vec<(Ts, Option<Ts>)>>);
 
 impl Halts {
-    /// No halts at all: a run that ignores them, for comparison.
+    /// No halts at all: a run that ignores them, as the tick studies did.
     pub fn none() -> Halts {
-        Halts(HashMap::new())
+        Halts::default()
     }
 
     pub fn load(data: &Path) -> Res<Halts> {
-        let path = data.join("external/halts/nyse_history.parquet");
-        let (r, _) = open_reader(&path, &["symbol", "halt_ts", "resume_trade_ts"], 1 << 16)?
+        Halts::read(&data.join("external/halts/nyse_history.parquet"))
+    }
+
+    pub fn read(path: &Path) -> Res<Halts> {
+        let mut h = Halts::none();
+        h.add(path)?;
+        Ok(h)
+    }
+
+    /// Those of a further list. The same halt may stand in both.
+    pub(crate) fn add(&mut self, path: &Path) -> Res<()> {
+        let (r, _) = open_reader(path, &["symbol", "halt_ts", "resume_trade_ts"], 1 << 16)?
             .ok_or(format!("{} missing", path.display()))?;
-        let mut m: HashMap<String, Vec<(Ts, Option<Ts>)>> = HashMap::new();
         for b in r {
             let b = b.map_err(|e| e.to_string())?;
             let sym = strs(col(&b, "symbol"));
@@ -313,19 +286,22 @@ impl Halts {
             let resume = times_ns(resume_col);
             for i in 0..b.num_rows() {
                 let res = if resume_col.is_null(i) { None } else { Some(resume[i]) };
-                m.entry(sym[i].to_string()).or_default().push((halt[i] + HALT_STAMP, res.map(|r| r + HALT_STAMP)));
+                self.0.entry(sym[i].to_string()).or_default().push((halt[i] + HALT_STAMP, res.map(|r| r + HALT_STAMP)));
             }
         }
-        Ok(Halts(m))
+        Ok(())
     }
 
     /// Halt intervals of a name within [start, end), merged where they overlap or touch. A halt without a resume
     /// lasts to the end of the window of its own day.
     pub fn intervals(&self, symbol: &str, start: Ts, end: Ts) -> Res<Vec<(Ts, Ts)>> {
         let mut v: Vec<(Ts, Ts)> = Vec::new();
-        for &(h, r) in self.0.get(symbol).map(|v| v.as_slice()).unwrap_or(&[]) {
+        let listed = self.0.get(symbol).map(|v| v.as_slice()).unwrap_or(&[]);
+        for &(h, r) in listed {
             let stop = match r {
                 Some(r) => r,
+                // another list has the same halt, and when it was over
+                None if listed.iter().any(|x| x.1.is_some() && x.0.abs_diff(h) <= SAME_HALT) => continue,
                 None => day_window(&civil_from_ns(h - 4 * 3600 * SEC))?.1, // New York date of the halt
             };
             let (a, b) = (h.max(start), stop.min(end));
@@ -374,12 +350,12 @@ pub struct DayFeed {
 impl DayFeed {
     /// All files of `names` on `date` between `start` and `end`. `names` must be sorted by symbol.
     pub fn open(data: &Path, date: &str, names: &[Name], halts: Option<&Halts>, start: Ts, end: Ts) -> Res<DayFeed> {
-        DayFeed::open_in(&data.join("ticks/full"), date, names, halts, start, end)
+        DayFeed::open_in(&data.join("ticks/full"), date, names, halts, start, end, Permit::Backtest)
     }
 
     /// As `open`, with the tick files under `ticks` (`<ticks>/{trades,quotes}/<SYM>/<date>.parquet`).
-    pub fn open_in(ticks: &Path, date: &str, names: &[Name], halts: Option<&Halts>, start: Ts, end: Ts) -> Res<DayFeed> {
-        refuse_holdout(date)?;
+    pub fn open_in(ticks: &Path, date: &str, names: &[Name], halts: Option<&Halts>, start: Ts, end: Ts, may: Permit) -> Res<DayFeed> {
+        may.check_day(Day::parse(date)?)?;
         let mut issues = DayIssues::default();
         let mut streams = Vec::new();
         let mut halt_events = Vec::new();
@@ -475,13 +451,6 @@ mod tests {
 
     #[test]
     fn new_york_time() {
-        // 2024: daylight saving from 2024-03-10 to 2024-11-03.
-        assert_eq!(ny_offset_hours("2024-03-08").unwrap(), 5);
-        assert_eq!(ny_offset_hours("2024-03-11").unwrap(), 4);
-        assert_eq!(ny_offset_hours("2024-11-01").unwrap(), 4);
-        assert_eq!(ny_offset_hours("2024-11-04").unwrap(), 5);
-        assert_eq!(ny_offset_hours("2018-03-12").unwrap(), 4);
-        assert_eq!(ny_offset_hours("2018-03-09").unwrap(), 5);
         // 2024-07-01 04:00 New York = 08:00 UTC
         assert_eq!(ny_minute("2024-07-01", 240).unwrap(), 1_719_820_800 * SEC);
         assert_eq!(civil_from_ns(1_719_820_800 * SEC), "2024-07-01");
@@ -499,9 +468,17 @@ mod tests {
     fn halts_merge_and_run_to_the_end_of_their_day() {
         let (s, e) = day_window("2024-07-01").unwrap();
         let mut m = HashMap::new();
-        m.insert("X".to_string(), vec![(s + 100, Some(s + 200)), (s + 150, Some(s + 300)), (s + 300, Some(s + 400)), (s + 1000, None)]);
+        m.insert("X".to_string(), vec![(s + 100, Some(s + 200)), (s + 150, Some(s + 300)), (s + 300, Some(s + 400)), (s + 10 * SEC, None)]);
         let h = Halts(m);
-        assert_eq!(h.intervals("X", s, e).unwrap(), vec![(s + 100, s + 400), (s + 1000, e)]);
+        assert_eq!(h.intervals("X", s, e).unwrap(), vec![(s + 100, s + 400), (s + 10 * SEC, e)]);
         assert!(h.intervals("Y", s, e).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_halt_listed_twice_ends_when_one_list_says_so() {
+        // TDTH, 2026-12-28: one list had the pause to the second and no end, the other to the millisecond with its end
+        let (s, e) = day_window("2024-07-01").unwrap();
+        let h = Halts(HashMap::from([("X".to_string(), vec![(s + 5 * SEC, None), (s + 5 * SEC + 320 * MS, Some(s + 600 * SEC))])]));
+        assert_eq!(h.intervals("X", s, e).unwrap(), vec![(s + 5 * SEC + 320 * MS, s + 600 * SEC)]);
     }
 }

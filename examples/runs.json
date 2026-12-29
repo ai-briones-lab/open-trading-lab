@@ -1,0 +1,8 @@
+[
+  {"name": "qqq_range", "title": "QQQ Range", "study": "QQQ Range", "variants": {"vwap": "out at the average price", "band": "out at the range"},
+   "note": "One-minute bars, $100,000 a trade. Costs as assumed are 0.01% of the money at each purchase and sale."},
+  {"name": "spy_trend", "title": "SPY Trend", "study": "SPY Trend", "variants": {"1min": "a look every minute"},
+   "note": "One-minute bars, $100,000 a trade. Costs as assumed are 0.01% of the money at each purchase and sale."},
+  {"name": "iwm_dip", "title": "IWM Dip", "study": "IWM Dip", "variants": {"5min": "steps of five minutes"},
+   "note": "One-minute bars, $100,000 a trade. Costs as assumed are 0.01% of the money at each purchase and sale."}
+]

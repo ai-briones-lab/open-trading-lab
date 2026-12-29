@@ -34,12 +34,39 @@
 //! Only under `MiddleOrQuote` such a quote fills as well, at the limit price, up to the size on offer.
 //! Prints at the market during a halt fill nothing.
 //!
+//! **Stop.** Waits until a regular print at the market, odd lots apart, reaches its price, then it is a market order of that moment. **Exits** of one order (`Ctx::exit`) share what
+//! that order filled and nobody has closed; what one takes, the others lose at the same moment, as with a broker's bracket.
+//!
+//! **Floor.** Strategies with money. They share the delays, one market (what one took is gone for the others) and the order of what happens;
+//! at the same moment they are called in the order of their seats. Every order passes its account (`house`, `account`), which can refuse it; orders without a limit
+//! are taken only when the account says how much to set aside for them (`Limits::market_room`). Stocks are valued at the last valid bid or close of a bar seen. The books follow the reports, so
+//! an account knows of a fill no sooner than the strategy.
+//!
+//! **Stops.** `Event::Stop` stops the purchases of one account or of all, or ends that; an account also stops itself, for a report that does not fit or the loss of a
+//! day. What is open stays, sales go on. Each beginning and end is an alert of the result and comes to the strategies of that account (`on_stop`) before the event that brought it.
+//!
+//! **Days.** A run can go over many days. `Phase::Day` ends every quote in force; `Phase::Open` and `Close` bound regular trading, outside which
+//! `Till` orders with `Hours::Regular` neither fill nor count. A split, a new ticker or the end of a stock ends its orders (`Removed`), changes or pays
+//! what is held, and only then the strategies hear of it. **Bars** fill resting orders of a floor by `BarRule`, after the minute is over;
+//! with `BarRule::market` they also fill market orders and `AtClose` (`run_bars`: strategies without money). Without it `AtClose` gets the last regular print, odd lots apart.
+//! Where ticks and bars of the same minute both come, both would fill: a feed gives one or the other for a stock and day.
+//!
+//! **Logbook.** `run_logged` writes down every event before anybody acts on it and everything a floor does before it takes effect (`journal`), so a run
+//! that was cut off goes on where it stopped, and one that does not do the past again stops at the first difference.
+//!
 //! **Not modelled:** the market's reaction to the order, and depth beyond the best price.
+use crate::account::{Alert, At, Mismatch, Ask, Booked, Paid, Refusal, Stop, StrategyId};
+use crate::broker::{Broker, Report};
 use crate::feed::Feed;
-use crate::strategy::{Action, Ctx, Strategy};
+use crate::house::{AccountId, House, Placed};
+use crate::journal::{Broken, Did, Journal, Log, NoLog};
+pub use crate::sim::OrderRecord;
+use crate::sim::{SimBroker, ARRIVE};
+use crate::strategy::{Action, Ctx, Purse, Strategy};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use crate::types::*;
+use crate::units::{Price, Scale, Shares, StockId, Usd};
 
 pub struct Lane {
     pub name: String,
@@ -48,18 +75,48 @@ pub struct Lane {
     pub strategy: Box<dyn Strategy>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct OrderRecord {
-    pub id: OrderId,
-    pub order: NewOrder,
-    /// Strategy's clock when it decided.
-    pub decided: Ts,
-    /// Time it reached the market; for a rejected order the time it was decided.
-    pub arrived: Ts,
-    pub filled: u32,
-    pub done: Done,
-    /// Market time of the end.
-    pub ended: Ts,
+/// Many strategies with money: they share one market, and those of one account its cash. See *Floor* in the module text.
+pub struct Floor {
+    pub name: String,
+    pub delays: Delays,
+    pub rules: FillRules,
+    /// How minute bars fill. `None`: only ticks do.
+    pub bars: Option<BarRule>,
+    pub house: House,
+    /// The company behind each name of the run, in the order of the names.
+    pub stocks: Vec<StockId>,
+    pub seats: Vec<Seat>,
+}
+
+pub struct Seat {
+    pub account: AccountId,
+    pub id: StrategyId,
+    pub strategy: Box<dyn Strategy>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Entry {
+    Trade(Booked),
+    Paid(Paid),
+}
+
+/// A report of the broker about this order that does not fit the account.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fault {
+    pub account: AccountId,
+    pub order: OrderId,
+    pub why: Mismatch,
+}
+
+pub struct FloorResult {
+    pub lane: LaneResult,
+    /// What changed the accounts, with the time it was known, in order.
+    pub booked: Vec<(Ts, AccountId, Entry)>,
+    /// Reports that did not fit an account: each has stopped its purchases. None in a sound run.
+    pub misfits: Vec<(Ts, Fault)>,
+    /// When which account stopped its purchases, and when a reason was over.
+    pub alerts: Vec<(Ts, AccountId, Alert)>,
+    pub house: House,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -79,6 +136,7 @@ pub struct Counts {
     pub trades: u64,
     pub late_trades: u64,
     pub special_trades: u64,
+    pub bars: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -92,20 +150,47 @@ pub struct DayResult {
 /// before `end` happens, also after the feed has run dry; nothing at `end` or later does, and orders still open then
 /// end with `EndOfRun` at `end`.
 pub fn run_day(feed: &mut dyn Feed, names: &[Name], lanes: Vec<Lane>, start: Ts, end: Ts) -> DayResult {
+    let mut runs: Vec<LaneRun> = lanes.into_iter().map(|l| LaneRun::new(l, names, None)).collect();
+    let Ok(counts) = drive(feed, names, &mut runs, start, end, &mut NoLog);
+    DayResult { counts, lanes: runs.into_iter().map(|r| r.finish(end).0).collect() }
+}
+
+/// The same on minute bars, each lane with its own way to fill on them.
+pub fn run_bars(feed: &mut dyn Feed, names: &[Name], lanes: Vec<(Lane, BarRule)>, start: Ts, end: Ts) -> DayResult {
+    let mut runs: Vec<LaneRun> = lanes.into_iter().map(|(l, bars)| LaneRun::new(l, names, Some(bars))).collect();
+    let Ok(counts) = drive(feed, names, &mut runs, start, end, &mut NoLog);
+    DayResult { counts, lanes: runs.into_iter().map(|r| r.finish(end).0).collect() }
+}
+
+/// The same for strategies with accounts. Floors never influence each other.
+pub fn run_floors(feed: &mut dyn Feed, names: &[Name], floors: Vec<Floor>, start: Ts, end: Ts) -> (Counts, Vec<FloorResult>) {
+    let mut runs: Vec<LaneRun> = floors.into_iter().map(|f| LaneRun::with_money(f, names)).collect();
+    let Ok(counts) = drive(feed, names, &mut runs, start, end, &mut NoLog);
+    (counts, runs.into_iter().map(|r| r.floor(end)).collect())
+}
+
+/// One floor with a logbook (`journal`): does again what is on file, then goes on. `feed` gives all events from `start`; one that cannot is behind `journal::Resume`.
+pub fn run_logged(feed: &mut dyn Feed, names: &[Name], floor: Floor, start: Ts, end: Ts, log: &mut Journal) -> Result<(Counts, FloorResult), Broken> {
+    let mut run = LaneRun::with_money(floor, names);
+    let counts = drive(feed, names, std::slice::from_mut(&mut run), start, end, log)?;
+    log.finish()?;
+    Ok((counts, run.floor(end)))
+}
+
+fn drive<L: Log>(feed: &mut dyn Feed, names: &[Name], runs: &mut [LaneRun], start: Ts, end: Ts, log: &mut L) -> Result<Counts, L::Stop> {
     let mut counts = Counts::default();
-    let mut runs: Vec<LaneRun> = lanes.into_iter().map(|l| LaneRun::new(l, names.len())).collect();
-    for r in &mut runs {
-        r.start(start, names);
+    for r in runs.iter_mut() {
+        r.start(start, names, log)?;
     }
     let mut buf = Buffer { events: VecDeque::new(), base: 0 };
     let mut next = feed.next();
     let mut last_key = (Ts::MIN, 0, 0);
     // Each round: every lane does what is due before the first unread moment, then that moment is read whole.
     while let Some(t_next) = next.map(|e| e.ts()).filter(|&t| t < end) {
-        for r in &mut runs {
+        for r in runs.iter_mut() {
             // Unread events reach the market at `t_next` or later and the strategy at `t_next + feed` or later.
             let bound = if r.delays.feed == 0 { (t_next, VIEW) } else { (t_next, MARKET) };
-            r.advance(&buf, names, bound);
+            r.advance(&buf, names, bound, log)?;
         }
         let oldest = runs.iter().map(|r| r.view).min().unwrap_or(buf.base + buf.events.len());
         buf.drop_before(oldest);
@@ -113,14 +198,16 @@ pub fn run_day(feed: &mut dyn Feed, names: &[Name], lanes: Vec<Lane>, start: Ts,
             assert!(e.key() >= last_key, "feed out of order: {e:?} after key {last_key:?}");
             last_key = e.key();
             counts.add(&e);
+            log.event(&e, names)?;
             buf.events.push_back(e);
             next = feed.next();
         }
+        log.received()?;
     }
-    for r in &mut runs {
-        r.advance(&buf, names, (end, ARRIVE));
+    for r in runs.iter_mut() {
+        r.advance(&buf, names, (end, ARRIVE), log)?;
     }
-    DayResult { counts, lanes: runs.into_iter().map(|r| r.finish(end)).collect() }
+    Ok(counts)
 }
 
 impl Counts {
@@ -135,7 +222,9 @@ impl Counts {
                 self.late_trades += (t.class == TradeClass::Late) as u64;
                 self.special_trades += (t.class == TradeClass::Special) as u64;
             }
-            Event::Halt { .. } | Event::Resume { .. } => {}
+            Event::Bar(_) => self.bars += 1,
+            Event::Phase { .. } | Event::Split { .. } | Event::Dividend { .. } | Event::Gone { .. } | Event::Halt { .. } | Event::Resume { .. }
+            | Event::Stop { .. } => {}
         }
     }
 }
@@ -158,103 +247,50 @@ impl Buffer {
     }
 }
 
-// Ranks of what is due at the same moment (module text, items 1 to 5).
-const ARRIVE: u8 = 0;
-const EXPIRE: u8 = 1;
+// Ranks of what is due at the same moment (module text, items 2 to 5; item 1 is in `sim`).
 const REPORT: u8 = 2;
 const TIMER: u8 = 3;
 const VIEW: u8 = 4;
 const MARKET: u8 = 5;
 
-enum Report {
-    Fill(Fill),
-    Done { order: OrderId, filled: u32, why: Done },
-}
-
-/// What a lane's orders meet at the market for one name.
-#[derive(Default)]
-struct SymState {
-    halted: bool,
-    in_force: InForce,
-    /// For the quote attached to fills of resting orders; kept through invalid quotes and halts.
-    last_valid: Option<Quote>,
-    /// Size this lane may still take at the quote in force: (bid side, ask side). `None` after an invalid quote or a halt.
-    offer: Option<(Offer, Offer)>,
-    /// Resting limit orders, in order of arrival.
-    resting: Vec<OrderId>,
-    /// Market orders under `RestFollows` waiting for size, in order of arrival.
-    waiting: Vec<OrderId>,
-}
-
-#[derive(Default, Clone, Copy)]
-enum InForce {
-    /// No quote yet, or none since a halt began.
-    #[default]
-    Nothing,
-    Invalid,
-    Valid(Quote),
-}
-
-#[derive(Clone, Copy)]
-struct Offer {
-    price: f64,
-    shown: u32,
-    left: u32,
-}
-
-impl Offer {
-    /// The offer after a new quote shows `size` at `price` on this side.
-    fn next(old: Option<Offer>, price: f64, size: u32) -> Offer {
-        let left = match old {
-            Some(o) if (o.price - price).abs() < EPS => o.left.min(size) + size.saturating_sub(o.shown),
-            _ => size,
-        };
-        Offer { price, shown: size, left }
-    }
-}
-
 #[derive(Clone, Copy)]
 enum Source {
     Nothing,
-    Arrival,
-    Expiry,
+    Broker,
     Report,
     Timer,
     View,
     Market,
 }
 
-enum Arrival {
-    Order(OrderId),
-    Cancel(OrderId),
+/// The accounts of a floor and which order belongs to whom.
+struct Money {
+    house: House,
+    stocks: Vec<StockId>,
+    /// By seat.
+    who: Vec<(AccountId, StrategyId)>,
+    /// By order id - 1; `None`: refused.
+    placed: Vec<Option<Placed>>,
+    booked: Vec<(Ts, AccountId, Entry)>,
+    misfits: Vec<(Ts, Fault)>,
+    alerts: Vec<(Ts, AccountId, Alert)>,
+    /// How many of `booked` and `misfits` the logbook has.
+    told: (usize, usize),
 }
 
 struct LaneRun {
     name: String,
     delays: Delays,
-    rules: FillRules,
-    strategy: Box<dyn Strategy>,
+    /// One without money, any number with.
+    strategies: Vec<Box<dyn Strategy>>,
+    /// The seat that sent each order, by id - 1.
+    sender: Vec<usize>,
+    money: Option<Money>,
     next_order: OrderId,
     actions: Vec<Action>,
-    /// By id - 1.
-    orders: Vec<OrderRecord>,
-    /// Quantity not yet filled, by id - 1.
-    left: Vec<u32>,
-    /// Ended (the record's `done` is final), by id - 1.
-    closed: Vec<bool>,
-    /// A quote reached the limit of this resting order (counted once), by id - 1.
-    reached: Vec<bool>,
-    fills: Vec<Fill>,
-    quote_reached_limit: u64,
-    syms: Vec<SymState>,
-    /// Sent in order of the strategy's clock with one constant delay, so they arrive in the order sent.
-    arrivals: VecDeque<(Ts, Arrival)>,
-    /// (time, order id); an order that ended before its time is skipped when it comes up.
-    expiries: BinaryHeap<Reverse<(Ts, OrderId)>>,
-    /// Market times come in order and the report delay is constant, so reports are due in the order made.
-    reports: VecDeque<(Ts, Report)>,
-    /// (due, sequence, time asked, tag).
-    timers: BinaryHeap<Reverse<(Ts, u64, Ts, u64)>>,
+    broker: SimBroker,
+    /// (due, sequence, time asked, tag, seat).
+    timers: BinaryHeap<Reverse<(Ts, u64, Ts, u64, usize)>>,
     timer_seq: u64,
     /// Stream index of the next event to reach the strategy, and of the next to reach the market.
     view: usize,
@@ -262,24 +298,16 @@ struct LaneRun {
 }
 
 impl LaneRun {
-    fn new(l: Lane, n_syms: usize) -> LaneRun {
+    fn new(l: Lane, names: &[Name], bars: Option<BarRule>) -> LaneRun {
         LaneRun {
             name: l.name,
             delays: l.delays,
-            rules: l.rules,
-            strategy: l.strategy,
+            strategies: vec![l.strategy],
+            sender: Vec::new(),
+            money: None,
             next_order: 1,
             actions: Vec::new(),
-            orders: Vec::new(),
-            left: Vec::new(),
-            closed: Vec::new(),
-            reached: Vec::new(),
-            fills: Vec::new(),
-            quote_reached_limit: 0,
-            syms: (0..n_syms).map(|_| SymState::default()).collect(),
-            arrivals: VecDeque::new(),
-            expiries: BinaryHeap::new(),
-            reports: VecDeque::new(),
+            broker: SimBroker::new(names, l.delays, l.rules, bars),
             timers: BinaryHeap::new(),
             timer_seq: 0,
             view: 0,
@@ -287,14 +315,49 @@ impl LaneRun {
         }
     }
 
-    fn start(&mut self, now: Ts, names: &[Name]) {
-        let mut ctx = Ctx::new(now, names, &mut self.next_order, &mut self.actions);
-        self.strategy.on_start(&mut ctx);
-        self.apply(now, names);
+    fn with_money(f: Floor, names: &[Name]) -> LaneRun {
+        assert_eq!(f.stocks.len(), names.len(), "a stock for every name");
+        let who = f.seats.iter().map(|s| (s.account, s.id)).collect();
+        let money = Money { house: f.house, stocks: f.stocks, who, placed: Vec::new(), booked: Vec::new(), misfits: Vec::new(), alerts: Vec::new(), told: (0, 0) };
+        LaneRun {
+            name: f.name,
+            delays: f.delays,
+            strategies: f.seats.into_iter().map(|s| s.strategy).collect(),
+            sender: Vec::new(),
+            money: Some(money),
+            next_order: 1,
+            actions: Vec::new(),
+            broker: SimBroker::new(names, f.delays, f.rules, f.bars),
+            timers: BinaryHeap::new(),
+            timer_seq: 0,
+            view: 0,
+            market: 0,
+        }
+    }
+
+    fn start<L: Log>(&mut self, now: Ts, names: &[Name], log: &mut L) -> Result<(), L::Stop> {
+        for seat in 0..self.strategies.len() {
+            self.call(seat, now, names, log, |s, ctx| s.on_start(ctx))?;
+        }
+        Ok(())
+    }
+
+    /// One callback of one strategy, then what it asked for.
+    fn call<L: Log>(&mut self, seat: usize, now: Ts, names: &[Name], log: &mut L, f: impl FnOnce(&mut dyn Strategy, &mut Ctx)) -> Result<(), L::Stop> {
+        let purse = self.money.as_ref().map(|m| {
+            let (account, strategy) = m.who[seat];
+            Purse { house: &m.house, account, strategy, stocks: &m.stocks }
+        });
+        let mut ctx = Ctx::new(now, names, &mut self.next_order, &mut self.actions, purse);
+        f(self.strategies[seat].as_mut(), &mut ctx);
+        if self.actions.is_empty() {
+            return Ok(());
+        }
+        self.apply(seat, now, names, log)
     }
 
     /// Handles everything due before `bound` (time, rank), earliest first.
-    fn advance(&mut self, buf: &Buffer, names: &[Name], bound: (Ts, u8)) {
+    fn advance<L: Log>(&mut self, buf: &Buffer, names: &[Name], bound: (Ts, u8), log: &mut L) -> Result<(), L::Stop> {
         loop {
             let mut due = ((Ts::MAX, u8::MAX), Source::Nothing);
             let mut consider = |key: (Ts, u8), src: Source| {
@@ -302,14 +365,11 @@ impl LaneRun {
                     due = (key, src);
                 }
             };
-            if let Some((t, _)) = self.arrivals.front() {
-                consider((*t, ARRIVE), Source::Arrival);
+            if let Some(key) = self.broker.next_step() {
+                consider(key, Source::Broker);
             }
-            if let Some(Reverse((t, _))) = self.expiries.peek() {
-                consider((*t, EXPIRE), Source::Expiry);
-            }
-            if let Some((t, _)) = self.reports.front() {
-                consider((*t, REPORT), Source::Report);
+            if let Some(t) = self.broker.next_report() {
+                consider((t, REPORT), Source::Report);
             }
             if let Some(Reverse((t, ..))) = self.timers.peek() {
                 consider((*t, TIMER), Source::Timer);
@@ -326,320 +386,272 @@ impl LaneRun {
             }
             let ((now, _), src) = due;
             if due.0 >= bound {
-                return;
+                return Ok(());
             }
             match src {
-                Source::Arrival => match self.arrivals.pop_front().unwrap().1 {
-                    Arrival::Order(id) => self.arrive(id, now),
-                    Arrival::Cancel(id) => {
-                        if self.is_open(id) {
-                            self.close(id, Done::Cancelled, now);
-                        }
-                    }
-                },
-                Source::Expiry => {
-                    let Reverse((_, id)) = self.expiries.pop().unwrap();
-                    if self.is_open(id) {
-                        self.close(id, Done::Expired, now);
-                    }
-                }
+                Source::Broker => self.broker.step(),
                 Source::Report => {
-                    let (_, rep) = self.reports.pop_front().unwrap();
-                    let mut ctx = Ctx::new(now, names, &mut self.next_order, &mut self.actions);
-                    match rep {
-                        Report::Fill(f) => self.strategy.on_fill(&f, &mut ctx),
-                        Report::Done { order, filled, why } => self.strategy.on_done(order, filled, why, &mut ctx),
+                    let rep = self.broker.take_report().expect("a report was due");
+                    log.did(now, &Did::Heard(rep), names)?;
+                    if let Some(m) = &mut self.money {
+                        m.book(&rep, now);
+                        m.tell(names, log)?;
                     }
-                    self.apply(now, names);
+                    self.alert(now, names, log)?;
+                    let (Report::Fill(Fill { order, .. }) | Report::Done { order, .. }) = rep;
+                    self.call(self.sender[order as usize - 1], now, names, log, |s, ctx| match rep {
+                        Report::Fill(f) => s.on_fill(&f, ctx),
+                        Report::Done { order, filled, why } => s.on_done(order, filled, why, ctx),
+                    })?;
                 }
                 Source::Timer => {
-                    let Reverse((_, _, at, tag)) = self.timers.pop().unwrap();
-                    let mut ctx = Ctx::new(now, names, &mut self.next_order, &mut self.actions);
-                    self.strategy.on_timer(at, tag, &mut ctx);
-                    self.apply(now, names);
+                    let Reverse((_, _, at, tag, seat)) = self.timers.pop().expect("a timer was due");
+                    self.call(seat, now, names, log, |s, ctx| s.on_timer(at, tag, ctx))?;
                 }
                 Source::View => {
-                    let e = *buf.get(self.view).unwrap();
+                    let e = buf.get(self.view).expect("an event was due");
                     self.view += 1;
-                    self.see(&e, now, names);
+                    self.see(e, now, names, log)?;
                 }
                 Source::Market => {
-                    let e = *buf.get(self.market).unwrap();
+                    let e = buf.get(self.market).expect("an event was due");
                     self.market += 1;
-                    self.at_market(&e);
+                    self.broker.on_market(e);
                 }
                 Source::Nothing => unreachable!("bound is below (Ts::MAX, u8::MAX)"),
             }
         }
     }
 
-    /// The strategy sees an event.
-    fn see(&mut self, e: &Event, now: Ts, names: &[Name]) {
-        let mut ctx = Ctx::new(now, names, &mut self.next_order, &mut self.actions);
-        match e {
-            Event::Halt { sym, .. } => self.strategy.on_halt(*sym, true, &mut ctx),
-            Event::Resume { sym, .. } => self.strategy.on_halt(*sym, false, &mut ctx),
-            Event::Quote(q) if q.valid() => self.strategy.on_quote(q, &mut ctx),
-            Event::Quote(q) => self.strategy.on_bad_quote(q.sym, &mut ctx),
-            Event::Trade(t) if t.class == TradeClass::Regular => self.strategy.on_trade(t, &mut ctx),
-            Event::Trade(_) => return,
+    /// The accounts and then the strategies see an event.
+    fn see<L: Log>(&mut self, e: &Event, now: Ts, names: &[Name], log: &mut L) -> Result<(), L::Stop> {
+        if let Some(m) = &mut self.money {
+            m.see(e, now);
+            m.tell(names, log)?;
         }
-        self.apply(now, names);
+        self.alert(now, names, log)?;
+        let alone = self.money.is_none();
+        for seat in 0..self.strategies.len() {
+            self.call(seat, now, names, log, |s, ctx| match e {
+                Event::Bar(b) => s.on_bar(b, ctx),
+                Event::Phase { phase, .. } => s.on_phase(*phase, ctx),
+                Event::Split { sym, ratio, .. } => s.on_split(*sym, *ratio, ctx),
+                Event::Dividend { sym, a_share, .. } => s.on_dividend(*sym, *a_share, ctx),
+                Event::Gone { sym, a_share, .. } => s.on_gone(*sym, *a_share, ctx),
+                Event::Halt { sym, .. } => s.on_halt(*sym, true, ctx),
+                Event::Resume { sym, .. } => s.on_halt(*sym, false, ctx),
+                Event::Stop { who: None, why, on, .. } if alone => s.on_stop(*why, *on, ctx),
+                Event::Stop { .. } => {} // its account has told it
+                Event::Quote(q) if q.valid() => s.on_quote(q, ctx),
+                Event::Quote(q) => s.on_bad_quote(q.sym, ctx),
+                Event::Trade(t) if t.class.at_market() => s.on_trade(t, ctx),
+                Event::Trade(_) => {}
+            })?;
+        }
+        Ok(())
     }
 
-    /// Carries out what the strategy asked for in its last callback, at its clock `now`.
-    fn apply(&mut self, now: Ts, names: &[Name]) {
+    /// Stops that began or ended: an alert, and the strategies of the account hear it.
+    fn alert<L: Log>(&mut self, now: Ts, names: &[Name], log: &mut L) -> Result<(), L::Stop> {
+        let Some(m) = &mut self.money else { return Ok(()) };
+        let first = m.alerts.len();
+        m.alerts.extend(m.house.alerts().map(|(account, a)| (now, account, a)));
+        for i in first..m.alerts.len() {
+            let Some(&(_, account, a)) = self.money.as_ref().and_then(|m| m.alerts.get(i)) else { break };
+            log.did(now, &Did::Alert(account, a), names)?;
+            for seat in 0..self.strategies.len() {
+                if self.money.as_ref().is_some_and(|m| m.who[seat].0 == account) {
+                    self.call(seat, now, names, log, |s, ctx| s.on_stop(a.why, a.on, ctx))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Carries out what a strategy asked for in its last callback, at its clock `now`.
+    fn apply<L: Log>(&mut self, seat: usize, now: Ts, names: &[Name], log: &mut L) -> Result<(), L::Stop> {
         let mut actions = std::mem::take(&mut self.actions);
-        let travel = self.delays.decide + self.delays.order;
         for a in actions.drain(..) {
             match a {
                 Action::Order(id, order) => {
-                    assert_eq!(id as usize, self.orders.len() + 1, "order ids count up from 1");
-                    let ok = order.qty > 0 && names.get(order.sym as usize).is_some_and(|n| now >= n.t_active);
-                    let arrived = if ok { now + travel } else { now };
-                    self.orders.push(OrderRecord { id, order, decided: now, arrived, filled: 0, done: Done::EndOfRun, ended: 0 });
-                    self.left.push(order.qty);
-                    self.closed.push(false);
-                    self.reached.push(false);
-                    if ok {
-                        self.arrivals.push_back((arrived, Arrival::Order(id)));
-                    } else {
-                        self.close(id, Done::Rejected, now);
+                    self.sender.push(seat);
+                    match self.money.as_mut().map_or(Ok(()), |m| m.ask(seat, &order, None, now)) {
+                        Ok(()) => {
+                            log.did(now, &Did::Order(id, order), names)?;
+                            self.broker.send(id, order, now);
+                        }
+                        Err(why) => {
+                            log.did(now, &Did::Refused(id, order, why), names)?;
+                            self.broker.refuse(id, order, why, now);
+                        }
                     }
                 }
-                Action::Cancel(id) => self.arrivals.push_back((now + travel, Arrival::Cancel(id))),
+                Action::Exit(id, parent, order) => {
+                    self.sender.push(seat);
+                    // only of its own orders, and only one that its account knows
+                    let own = |m: &Money| m.placed.get((parent as usize).checked_sub(1)?).copied().flatten().filter(|_| self.sender[parent as usize - 1] == seat);
+                    let asked = match &mut self.money {
+                        None => Ok(()),
+                        Some(m) => {
+                            let closes = own(m);
+                            m.ask(seat, &order, Some(closes), now)
+                        }
+                    };
+                    match asked {
+                        Ok(()) => {
+                            log.did(now, &Did::Exit(id, parent, order), names)?;
+                            self.broker.send_exit(id, parent, order, now);
+                        }
+                        Err(why) => {
+                            log.did(now, &Did::Refused(id, order, why), names)?;
+                            self.broker.refuse(id, order, why, now);
+                        }
+                    }
+                }
+                // an order of another strategy is none of its business
+                Action::Cancel(id) => {
+                    if (id as usize).checked_sub(1).and_then(|i| self.sender.get(i)).is_none_or(|&s| s == seat) {
+                        log.did(now, &Did::Cancel(id), names)?;
+                        self.broker.cancel(id, now);
+                    }
+                }
                 Action::Timer { at, tag } => {
-                    self.timers.push(Reverse((at.max(now), self.timer_seq, at, tag)));
+                    self.timers.push(Reverse((at.max(now), self.timer_seq, at, tag, seat)));
                     self.timer_seq += 1;
                 }
             }
         }
         self.actions = actions;
+        Ok(())
     }
 
-    fn idx(id: OrderId) -> usize {
-        id as usize - 1
-    }
-
-    /// Reached the market and not ended.
-    fn is_open(&self, id: OrderId) -> bool {
-        id >= 1 && (id as usize) <= self.orders.len() && !self.closed[Self::idx(id)]
-    }
-
-    /// An order reaches the market at `now`.
-    fn arrive(&mut self, id: OrderId, now: Ts) {
-        let o = self.orders[Self::idx(id)].order;
-        let tradeable = self.tradeable(o.sym, now);
-        match o.kind {
-            OrderKind::Market => {
-                if let Ok(q) = tradeable {
-                    self.take(id, &q, now);
-                }
-                let filled_all = self.left[Self::idx(id)] == 0;
-                match (self.rules.market, tradeable) {
-                    _ if filled_all => self.close(id, Done::Filled, now),
-                    (MarketRule::RestUnfilled, Ok(_)) => self.close(id, Done::SizeExhausted, now),
-                    (MarketRule::RestUnfilled, Err(why)) => self.close(id, why, now),
-                    (MarketRule::RestFollows { limit }, _) => {
-                        self.syms[o.sym as usize].waiting.push(id);
-                        self.expiries.push(Reverse((now + limit, id)));
-                    }
-                }
-            }
-            OrderKind::Limit { price, ttl } => {
-                if let Ok(q) = tradeable {
-                    let reaches = match o.side {
-                        Side::Buy => q.ask <= price + EPS,
-                        Side::Sell => q.bid >= price - EPS,
-                    };
-                    if reaches {
-                        self.take(id, &q, now);
-                    }
-                }
-                if self.left[Self::idx(id)] == 0 {
-                    self.close(id, Done::Filled, now);
-                } else {
-                    self.syms[o.sym as usize].resting.push(id);
-                    self.expiries.push(Reverse((now + ttl, id)));
-                }
-            }
+    /// The result of a run made with money.
+    fn floor(self, end: Ts) -> FloorResult {
+        match self.finish(end) {
+            (lane, Some(m)) => FloorResult { lane, booked: m.booked, misfits: m.misfits, alerts: m.alerts, house: m.house },
+            (_, None) => unreachable!("made with money"),
         }
     }
 
-    /// The quote an order arriving at `now` can trade on, or why there is none. Checks in the order of the module text.
-    fn tradeable(&self, sym: SymId, now: Ts) -> Result<Quote, Done> {
-        let s = &self.syms[sym as usize];
-        if s.halted {
-            return Err(Done::Halted);
-        }
-        match s.in_force {
-            InForce::Nothing => Err(Done::NoQuote),
-            InForce::Invalid => Err(Done::InvalidQuote),
-            InForce::Valid(q) if self.rules.stale_after.is_some_and(|x| now - q.ts > x) => Err(Done::StaleQuote),
-            InForce::Valid(q) => Ok(q),
-        }
-    }
-
-    /// Takes what this lane may still take from the far side of `q`, at the quote's price.
-    fn take(&mut self, id: OrderId, q: &Quote, now: Ts) {
-        let i = Self::idx(id);
-        let o = self.orders[i].order;
-        let (bid, ask) = self.syms[o.sym as usize].offer.as_mut().expect("a valid quote in force has an offer");
-        let (offer, price) = match o.side {
-            Side::Buy => (ask, q.ask),
-            Side::Sell => (bid, q.bid),
-        };
-        let n = self.left[i].min(offer.left);
-        if n > 0 {
-            offer.left -= n;
-            self.fill(id, n, price, now, Some(*q));
-        }
-    }
-
-    fn fill(&mut self, id: OrderId, qty: u32, price: f64, now: Ts, quote: Option<Quote>) {
-        let i = Self::idx(id);
-        let o = &mut self.orders[i];
-        self.left[i] -= qty;
-        o.filled += qty;
-        let f = Fill { order: id, sym: o.order.sym, side: o.order.side, qty, price, ts: now, quote };
-        self.fills.push(f);
-        self.reports.push_back((now + self.delays.report, Report::Fill(f)));
-    }
-
-    fn close(&mut self, id: OrderId, why: Done, now: Ts) {
-        let i = Self::idx(id);
-        self.closed[i] = true;
-        let o = &mut self.orders[i];
-        o.done = why;
-        o.ended = now;
-        let (sym, filled) = (o.order.sym as usize, o.filled);
-        if let Some(s) = self.syms.get_mut(sym) {
-            s.resting.retain(|&x| x != id);
-            s.waiting.retain(|&x| x != id);
-        }
-        self.reports.push_back((now + self.delays.report, Report::Done { order: id, filled, why }));
-    }
-
-    /// An event at the market, at its own time.
-    fn at_market(&mut self, e: &Event) {
-        match *e {
-            Event::Halt { sym, .. } => {
-                let s = &mut self.syms[sym as usize];
-                s.halted = true;
-                s.in_force = InForce::Nothing;
-                s.offer = None;
-            }
-            Event::Resume { sym, .. } => self.syms[sym as usize].halted = false,
-            Event::Quote(q) => {
-                let s = &mut self.syms[q.sym as usize];
-                if !q.valid() {
-                    s.in_force = InForce::Invalid;
-                    s.offer = None;
-                    return;
-                }
-                let old = s.offer;
-                s.offer = Some((
-                    Offer::next(old.map(|o| o.0), q.bid, q.bid_size),
-                    Offer::next(old.map(|o| o.1), q.ask, q.ask_size),
-                ));
-                s.in_force = InForce::Valid(q);
-                s.last_valid = Some(q);
-                if s.halted {
-                    return;
-                }
-                let mut waiting = std::mem::take(&mut s.waiting);
-                for &id in &waiting {
-                    self.take(id, &q, q.ts);
-                    if self.left[Self::idx(id)] == 0 {
-                        self.close(id, Done::Filled, q.ts);
-                    }
-                }
-                waiting.retain(|&id| !self.closed[Self::idx(id)]);
-                self.syms[q.sym as usize].waiting = waiting;
-                for k in 0..self.syms[q.sym as usize].resting.len() {
-                    let id = self.syms[q.sym as usize].resting[k];
-                    let i = Self::idx(id);
-                    let o = self.orders[i].order;
-                    let OrderKind::Limit { price, .. } = o.kind else { unreachable!() };
-                    let reaches = match o.side {
-                        Side::Buy => q.ask <= price + EPS,
-                        Side::Sell => q.bid >= price - EPS,
-                    };
-                    if reaches && !self.reached[i] {
-                        self.reached[i] = true;
-                        self.quote_reached_limit += 1;
-                    }
-                    if reaches && self.rules.limit == LimitRule::MiddleOrQuote {
-                        let (bid, ask) = self.syms[q.sym as usize].offer.as_mut().expect("a valid quote in force has an offer");
-                        let offer = if o.side == Side::Buy { ask } else { bid };
-                        let n = self.left[i].min(offer.left);
-                        if n > 0 {
-                            offer.left -= n;
-                            self.fill(id, n, price, q.ts, Some(q));
-                        }
-                    }
-                }
-                let done: Vec<OrderId> =
-                    self.syms[q.sym as usize].resting.iter().copied().filter(|&id| self.left[Self::idx(id)] == 0).collect();
-                for id in done {
-                    self.close(id, Done::Filled, q.ts);
-                }
-            }
-            Event::Trade(t) => {
-                let s = &self.syms[t.sym as usize];
-                if t.class != TradeClass::Regular || s.halted || s.resting.is_empty() {
-                    return;
-                }
-                let quote = s.last_valid;
-                let mut print_left = t.size;
-                let mut resting = std::mem::take(&mut self.syms[t.sym as usize].resting);
-                for &id in &resting {
-                    if print_left == 0 {
-                        break;
-                    }
-                    let i = Self::idx(id);
-                    let o = self.orders[i].order;
-                    let OrderKind::Limit { price, .. } = o.kind else { unreachable!() };
-                    if !accepts(self.rules.limit, o.side, price, &t) {
-                        continue;
-                    }
-                    let n = print_left.min(self.left[i]);
-                    print_left -= n;
-                    self.fill(id, n, price, t.ts, quote);
-                    if self.left[i] == 0 {
-                        self.close(id, Done::Filled, t.ts);
-                    }
-                }
-                resting.retain(|&id| !self.closed[Self::idx(id)]);
-                self.syms[t.sym as usize].resting = resting;
-            }
-        }
-    }
-
-    fn finish(mut self, end: Ts) -> LaneResult {
-        for (i, o) in self.orders.iter_mut().enumerate() {
-            if !self.closed[i] {
-                o.done = Done::EndOfRun;
-                o.ended = end;
-            }
-        }
-        LaneResult { name: self.name, orders: self.orders, fills: self.fills, quote_reached_limit: self.quote_reached_limit }
+    fn finish(self, end: Ts) -> (LaneResult, Option<Money>) {
+        let r = self.broker.finish(end);
+        (LaneResult { name: self.name, orders: r.orders, fills: r.fills, quote_reached_limit: r.quote_reached_limit }, self.money)
     }
 }
 
-/// Does a regular print fill a resting limit order under `rule`?
-fn accepts(rule: LimitRule, side: Side, limit: f64, t: &Trade) -> bool {
-    let through = match side {
-        Side::Buy => t.price < limit - EPS,
-        Side::Sell => t.price > limit + EPS,
-    };
-    let at_or_through = match side {
-        Side::Buy => t.price <= limit + EPS,
-        Side::Sell => t.price >= limit - EPS,
-    };
-    match rule {
-        LimitRule::Strict => !t.off_exchange && t.size >= 100 && through,
-        LimitRule::Middle | LimitRule::MiddleOrQuote => !t.off_exchange && through,
-        LimitRule::Generous => at_or_through,
+impl Money {
+    /// Writes down what has changed the accounts since the last time.
+    fn tell<L: Log>(&mut self, names: &[Name], log: &mut L) -> Result<(), L::Stop> {
+        let sym = |stock: StockId| self.stocks.iter().position(|&s| s == stock).expect("only stocks of the run are held") as SymId;
+        for &(now, account, entry) in &self.booked[self.told.0..] {
+            let did = match entry {
+                Entry::Trade(b) => Did::Booked(account, sym(b.stock), b),
+                Entry::Paid(p) => Did::Paid(account, sym(p.stock), p),
+            };
+            log.did(now, &did, names)?;
+        }
+        for (now, fault) in &self.misfits[self.told.1..] {
+            log.did(*now, &Did::Misfit(*fault), names)?;
+        }
+        self.told = (self.booked.len(), self.misfits.len());
+        Ok(())
+    }
+
+    fn see(&mut self, e: &Event, now: Ts) {
+        let stock = self.stocks[e.sym() as usize];
+        let seen = match e {
+            Event::Quote(q) if q.valid() => Price::new(q.bid).zip(Price::new(q.ask)),
+            Event::Bar(b) => Price::new(b.close).map(|p| (p, p)),
+            Event::Quote(_) | Event::Trade(_) | Event::Halt { .. } | Event::Resume { .. } => None,
+            Event::Stop { who, why, on, .. } => {
+                if *on {
+                    self.house.stop(*who, *why);
+                } else {
+                    self.house.resume(*who, *why);
+                }
+                None
+            }
+            Event::Phase { phase: Phase::Day, .. } => {
+                let paid = self.house.new_day();
+                self.paid(paid, now);
+                None
+            }
+            Event::Phase { phase: Phase::Open | Phase::Close, .. } => None,
+            Event::Split { ratio, .. } => {
+                let after = Scale::new(*ratio).expect("a split has a ratio above nothing");
+                let paid = self.house.split(stock, Scale::ONE, after);
+                self.paid(paid, now);
+                None
+            }
+            Event::Dividend { a_share, .. } => {
+                let paid = self.house.dividend(stock, Usd::new(*a_share));
+                self.paid(paid, now);
+                None
+            }
+            Event::Gone { a_share, .. } => {
+                let paid = self.house.ended(stock, Usd::new(*a_share));
+                self.paid(paid, now);
+                None
+            }
+        };
+        if let Some((bid, ask)) = seen {
+            self.house.see_quote(stock, bid, ask);
+        }
+    }
+
+    fn paid(&mut self, paid: Vec<(AccountId, Paid)>, now: Ts) {
+        self.booked.extend(paid.into_iter().map(|(a, p)| (now, a, Entry::Paid(p))));
+    }
+
+    /// Puts the order to its account. The answer is kept for the reports to come. `closes`: of an exit, the order it closes, `None` in it when the account has none such.
+    fn ask(&mut self, seat: usize, o: &NewOrder, closes: Option<Option<Placed>>, now: Ts) -> Result<(), Refusal> {
+        let r = self.try_ask(seat, o, closes, now);
+        self.placed.push(r.ok());
+        r.map(|_| ())
+    }
+
+    fn try_ask(&mut self, seat: usize, o: &NewOrder, closes: Option<Option<Placed>>, now: Ts) -> Result<Placed, Refusal> {
+        const DAY: Ts = 86_400 * SEC;
+        let priced = |p: f64| Price::new(p).ok_or(Refusal::BadLimit);
+        let (at, ttl) = match o.kind {
+            OrderKind::Market | OrderKind::AtClose => (At::Market, 0),
+            OrderKind::Stop { price, until, .. } => (At::Stop(priced(price)?), until - now),
+            OrderKind::Limit { price, ttl } => (At::Limit(priced(price)?), ttl),
+            OrderKind::Till { price, until, .. } => (At::Limit(priced(price)?), until - now),
+        };
+        let closes = closes.map(|c| c.map(|p| p.ticket).ok_or(Refusal::NoExits)).transpose()?;
+        let stock = *self.stocks.get(o.sym as usize).ok_or(Refusal::NoPrice)?;
+        let (account, strategy) = self.who[seat];
+        let days = 1 + u32::try_from(ttl.max(0) / DAY).unwrap_or(u32::MAX - 1);
+        let ask = Ask { strategy, stock, side: o.side, shares: Shares::new(o.qty.into()), at, days, closes };
+        self.house.ask(account, ask, now)
+    }
+
+    /// The books change when we learn of a fill, not when it happens.
+    fn book(&mut self, r: &Report, now: Ts) {
+        let (Report::Fill(Fill { order, .. }) | Report::Done { order, .. }) = r;
+        let Some(placed) = self.placed[*order as usize - 1] else { return };
+        // The house has stopped the account of a report that does not fit
+        let fits = match r {
+            Report::Fill(f) => match Price::new(f.price) {
+                Some(p) => self.house.fill(placed, Shares::new(f.qty.into()), p, f.role).map(|b| self.booked.push((now, placed.account, Entry::Trade(b)))),
+                None => {
+                    self.house.stop(Some(placed.account), Stop::BrokerDiffers);
+                    Err(Mismatch::NoPrice(placed.ticket))
+                }
+            },
+            Report::Done { why, .. } => match why {
+                Done::Filled => Ok(()), // its last fill has ended it
+                Done::Removed => {
+                    self.house.removed(placed);
+                    Ok(())
+                }
+                Done::SizeExhausted | Done::NoQuote | Done::InvalidQuote | Done::StaleQuote | Done::Halted | Done::Expired | Done::Cancelled
+                | Done::NothingLeft | Done::Rejected | Done::Refused(_) | Done::EndOfRun => self.house.end(placed).map(|_| ()),
+            },
+        };
+        if let Err(why) = fits {
+            self.misfits.push((now, Fault { account: placed.account, order: *order, why }));
+        }
     }
 }

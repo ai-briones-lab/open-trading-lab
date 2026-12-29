@@ -182,13 +182,16 @@ fn stream_order_is_time_then_halts_quotes_trades_then_symbol_then_file_order() {
 
 #[test]
 fn condition_codes() {
-    for c in ["@", "@,T,I", " ,F", "@,F,T,I", " ,I", "@,O,X", "@,6,X", " ,5", ""] {
+    for c in ["@,T,I", "@,F,T,I", " ,I"] {
+        assert_eq!(classify(c), TradeClass::OddLot, "{c:?}");
+    }
+    for c in ["@", " ,F", "@,O,X", "@,6,X", " ,5", ""] {
         assert_eq!(classify(c), TradeClass::Regular, "{c:?}");
     }
     for c in ["@,Z", " ,F,Z", "@,U", "@,U,I", "@,P", "@,4,Z"] {
         assert_eq!(classify(c), TradeClass::Late, "{c:?}");
     }
-    for c in ["@,C", "@,4,I", "@,7,V", "@,M", "@,Q", "@,9", " ,B", "W,T", "@,R", "@,N"] {
+    for c in ["@,C", "@,4,I", "@,I,4", "@,7,V", "@,M", "@,Q", "@,9", " ,B", "W,T", "@,R", "@,N"] {
         assert_eq!(classify(c), TradeClass::Special, "{c:?}");
     }
 }
@@ -224,7 +227,7 @@ fn late_and_special_prints_and_bad_quotes_are_hidden_and_counted() {
         log,
         ["1000 quote 0 1/1.1", "1300 trade 0 1.1x50", "1400 bad 0", "1500 bad 0", "1600 bad 0", "1700 bad 0", "1800 quote 0 1/1.2"]
     );
-    assert_eq!(r.counts, Counts { quotes: 6, invalid_quotes: 4, trades: 3, late_trades: 1, special_trades: 1 });
+    assert_eq!(r.counts, Counts { quotes: 6, invalid_quotes: 4, trades: 3, late_trades: 1, special_trades: 1, bars: 0 });
 }
 
 #[test]

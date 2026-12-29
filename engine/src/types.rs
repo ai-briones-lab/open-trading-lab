@@ -1,4 +1,7 @@
 //! Events, orders, fills, settings.
+use crate::account::{Refusal, Stop};
+use crate::fees::Role;
+use crate::house::AccountId;
 
 /// Nanoseconds since 1970 UTC.
 pub type Ts = i64;
@@ -36,12 +39,24 @@ impl Quote {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TradeClass {
-    /// Seen by strategies, can fill resting orders.
+    /// Seen by strategies, can fill resting orders, sets the last price.
     Regular,
+    /// The same but for the last price: no stop goes by it, no closing price, and no bar has it as its high or low.
+    OddLot,
     /// Reported late or out of sequence: carries an old time but was not visible then.
     Late,
     /// Not a trade at the market of that moment (average price, derivative, cash, official open/close, ...).
     Special,
+}
+
+impl TradeClass {
+    /// A trade at the market of its moment, of any size.
+    pub fn at_market(self) -> bool {
+        match self {
+            TradeClass::Regular | TradeClass::OddLot => true,
+            TradeClass::Late | TradeClass::Special => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,10 +70,55 @@ pub struct Trade {
     pub class: TradeClass,
 }
 
+/// A minute of trading, seen when it is over: `ts` is its last nanosecond, so that it comes before all that happens at the full minute,
+/// an order's end too. For stocks and days without ticks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bar {
+    pub ts: Ts,
+    pub sym: SymId,
+    pub open: f64,
+    pub low: f64,
+    pub high: f64,
+    pub close: f64,
+    /// Average price of the shares traded.
+    pub vwap: f64,
+    pub volume: f64,
+}
+
+pub const MINUTE: Ts = 60 * SEC;
+
+impl Bar {
+    pub fn began(&self) -> Ts {
+        self.ts + 1 - MINUTE
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// A trading day begins, before its first trade. Nothing of the day before is in force any more.
+    Day,
+    /// Regular trading begins.
+    Open,
+    /// Regular trading ends.
+    Close,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Event {
+    Bar(Bar),
+    /// For all names.
+    Phase { ts: Ts, phase: Phase },
+    /// A share has become `ratio` shares (0.1: ten became one). 1: only the ticker is new. The broker has ended all orders.
+    Split { ts: Ts, sym: SymId, ratio: f64 },
+    /// Who held a share at the last close is paid `a_share`: a dividend, or what a part split off was worth. Orders stay.
+    Dividend { ts: Ts, sym: SymId, a_share: f64 },
+    /// The stock has ended and pays `a_share` for each share: a takeover, or nothing.
+    Gone { ts: Ts, sym: SymId, a_share: f64 },
     Halt { ts: Ts, sym: SymId },
     Resume { ts: Ts, sym: SymId },
+    /// From outside the run: the purchases of an account, or of all (`None`), stop for this reason, or it is over (`on` false). Sales go on.
+    /// Who watches the prices says so with `NoPrices` (`feed::Quiet`), who asks the broker with `BrokerDiffers` (`House::differences`).
+    Stop { ts: Ts, who: Option<AccountId>, why: Stop, on: bool },
     Quote(Quote),
     Trade(Trade),
 }
@@ -67,6 +127,8 @@ impl Event {
     pub fn ts(&self) -> Ts {
         match self {
             Event::Halt { ts, .. } | Event::Resume { ts, .. } => *ts,
+            Event::Stop { ts, .. } | Event::Phase { ts, .. } | Event::Split { ts, .. } | Event::Dividend { ts, .. } | Event::Gone { ts, .. } => *ts,
+            Event::Bar(b) => b.ts,
             Event::Quote(q) => q.ts,
             Event::Trade(t) => t.ts,
         }
@@ -74,17 +136,24 @@ impl Event {
     pub fn sym(&self) -> SymId {
         match self {
             Event::Halt { sym, .. } | Event::Resume { sym, .. } => *sym,
+            Event::Phase { .. } | Event::Stop { .. } => 0,
+            Event::Split { sym, .. } | Event::Dividend { sym, .. } | Event::Gone { sym, .. } => *sym,
+            Event::Bar(b) => b.sym,
             Event::Quote(q) => q.sym,
             Event::Trade(t) => t.sym,
         }
     }
-    /// Order of the stream: time, then halts and resumes before quotes before trades, then symbol.
+    /// Order of the stream: time, then stops and bars (the minute that has just ended), splits, dividends and ends of stocks, phases of the day, halts and
+    /// resumes, quotes, trades, then symbol. So nobody who acts at the start of a day still counts in yesterday's shares.
     /// Events equal in all three keep their order in the file.
     pub fn key(&self) -> (Ts, u8, SymId) {
         let kind = match self {
-            Event::Halt { .. } | Event::Resume { .. } => 0,
-            Event::Quote(_) => 1,
-            Event::Trade(_) => 2,
+            Event::Stop { .. } | Event::Bar(_) => 0,
+            Event::Split { .. } | Event::Dividend { .. } | Event::Gone { .. } => 1,
+            Event::Phase { .. } => 2,
+            Event::Halt { .. } | Event::Resume { .. } => 3,
+            Event::Quote(_) => 4,
+            Event::Trade(_) => 5,
         };
         (self.ts(), kind, self.sym())
     }
@@ -99,8 +168,30 @@ pub enum Side {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OrderKind {
     Market,
+    /// Market at the close of regular trading: with `BarRule::market` the closing price of the day's bars, else the last regular print, odd lots apart, before `Phase::Close`, which stands
+    /// for the closing auction. Taken from the beginning of the day (`Phase::Day`) on. A feed without phases has no close.
+    AtClose,
     /// Rests at the limit until filled, cancelled or `ttl` after it reached the market.
     Limit { price: f64, ttl: Ts },
+    /// Rests at the limit until a moment, which may be days away, and works only in its hours.
+    Till { price: f64, until: Ts, hours: Hours },
+    /// Becomes a market order once the stock trades at `price` or beyond it: above it for a purchase, below it for a sale.
+    Stop { price: f64, until: Ts, hours: Hours },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hours {
+    Regular,
+    All,
+}
+
+impl OrderKind {
+    pub fn limit(&self) -> Option<f64> {
+        match *self {
+            OrderKind::Market | OrderKind::AtClose | OrderKind::Stop { .. } => None,
+            OrderKind::Limit { price, .. } | OrderKind::Till { price, .. } => Some(price),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,6 +214,8 @@ pub struct Fill {
     /// The last valid quote at the fill, for results at 0 and 2x costs. `None` only for a print that filled
     /// a resting order before any valid quote.
     pub quote: Option<Quote>,
+    /// Whether the order met one that was waiting, or waited itself: brokers charge for the first.
+    pub role: Role,
 }
 
 /// Why an order ended.
@@ -139,8 +232,14 @@ pub enum Done {
     /// `follow` (market) or `ttl` (limit) ran out.
     Expired,
     Cancelled,
+    /// By the broker, because of a split, a new ticker or the end of the stock.
+    Removed,
+    /// An exit (`Ctx::exit`) whose shares are gone: another exit took them, or its order ended without a fill.
+    NothingLeft,
     /// Sent before the name's `t_active`, or with zero quantity. Never reached the market.
     Rejected,
+    /// Our own account refused it (`account`). Never reached the market.
+    Refused(Refusal),
     /// Still open when the run ended.
     EndOfRun,
 }
@@ -174,6 +273,37 @@ pub struct FillRules {
     pub limit: LimitRule,
     /// A quote older than this fills nothing. `None`: a quote stays in force until the next one.
     pub stale_after: Option<Ts>,
+}
+
+/// How minute bars fill resting orders: of the dollars that traded in the bar beyond the limit, taken as spread evenly from its low to
+/// its high, this share is ours. It stands for the queue, which bars do not show. An order meets only bars that began after it
+/// had arrived. Paid is the limit; only when the first minute of regular trading lies wholly beyond the limit, its price nearest to the limit.
+/// A market order gets the opening price of the next minute that trades, worse by half the spread, and no more shares than its share of the
+/// bar's; the rest goes on to the next minute, until the close.
+/// A stop is met in every minute that reaches its price, the one that began when it arrived included, and before a limit of the same position: which came first
+/// is not seen. Paid is its price, or the opening beyond it, worse by half the spread. Only a limit that the minute already opens beyond comes before it.
+/// With `MiddleOrQuote` an order that waited for the open also takes a quote of that minute beyond its limit, at the quote's price.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarRule {
+    pub buy: BarShare,
+    pub sell: BarShare,
+    /// Half the spread as a part of the price. `None`: market orders and stops need ticks.
+    pub market: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BarShare {
+    pub share: f64,
+    /// Only a minute that traded wholly beyond the limit counts: the stricter proof.
+    pub whole: bool,
+}
+
+impl BarRule {
+    /// The same for both sides, a minute counts with the part of it that lies beyond the limit.
+    pub fn both(share: f64) -> BarRule {
+        let s = BarShare { share, whole: false };
+        BarRule { buy: s, sell: s, market: None }
+    }
 }
 
 /// All constant within a run, so a run is repeatable. The compute time really used is measured and reported

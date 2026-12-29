@@ -1,0 +1,4 @@
+{
+  "first": "2016-01-04", "last": "2025-12-31", "cash": 1000000, "n": 100, "invested": 0.995, "costs_bp": [0, 1, 2], "of_volume": 0.05,
+  "history": "derived/daily/stocks.parquet", "sessions": "reference/market_days.csv", "candidates": "./top100_candidates.csv"
+}

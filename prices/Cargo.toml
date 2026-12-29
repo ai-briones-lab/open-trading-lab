@@ -1,0 +1,25 @@
+[package]
+name = "tl-prices"
+version = "0.1.0"
+edition = "2021"
+description = "Market data: the corrected daily history of every US stock, built from raw bars, corporate actions and SEC files"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+tl-engine = { path = "../engine" }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "snap"] }
+arrow-array = "60"
+arrow-schema = "60"
+rayon = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+csv = "1"
+flate2 = "1"
+fancy-regex = "0.14"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"

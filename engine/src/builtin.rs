@@ -1,5 +1,5 @@
 //! Small strategies that come with the engine: one that exercises the simulator on real data, one that writes
-//! down what a strategy sees per second.
+//! down what a strategy sees per second (for comparison with the per-second arrays of the tick studies).
 use crate::strategy::{Ctx, Strategy};
 use crate::types::*;
 use std::sync::{Arc, Mutex};

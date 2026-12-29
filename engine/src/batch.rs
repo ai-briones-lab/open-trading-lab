@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 pub type Day = (String, Vec<Name>);
 
-/// Lanes for the built-in strategy: the delay settings (feed / decide / order / report, ms), each with
+/// Lanes for the built-in strategy: the delay settings of step 1 (feed / decide / order / report, ms), each with
 /// another fill rule so that every rule is exercised.
 pub fn pulse_lanes() -> Vec<Lane> {
     let d = |f: i64, de: i64, o: i64, r: i64| Delays { feed: f * MS, decide: de * MS, order: o * MS, report: r * MS };
@@ -188,8 +188,8 @@ pub fn orders_parquet(outs: &[DayOut]) -> Vec<u8> {
                 side.push(format!("{:?}", o.order.side));
                 qty.push(o.order.qty);
                 match o.order.kind {
-                    OrderKind::Market => {
-                        kind.push("market".to_string());
+                    k @ (OrderKind::Market | OrderKind::AtClose) => {
+                        kind.push(if k == OrderKind::Market { "market" } else { "close" }.to_string());
                         limit.push(None);
                         ttl.push(None);
                     }
@@ -197,6 +197,11 @@ pub fn orders_parquet(outs: &[DayOut]) -> Vec<u8> {
                         kind.push("limit".to_string());
                         limit.push(Some(price));
                         ttl.push(Some(t));
+                    }
+                    k @ (OrderKind::Till { price, until, .. } | OrderKind::Stop { price, until, .. }) => {
+                        kind.push(if matches!(k, OrderKind::Stop { .. }) { "stop" } else { "till" }.to_string());
+                        limit.push(Some(price));
+                        ttl.push(Some(until - o.arrived));
                     }
                 }
                 decided.push(o.decided);
