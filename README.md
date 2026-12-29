@@ -27,10 +27,11 @@ cargo build --release
 (cd dash/web && npm ci && npm run build)
 
 export TRADING_LAB_DATA=$HOME/trading-demo
-target/release/market demo --data $TRADING_LAB_DATA       # ten years of made-up prices, about 80 MB
+target/release/market demo --data $TRADING_LAB_DATA       # ten years of made-up prices, about 120 MB
 for s in qqq_range spy_trend iwm_dip; do
   target/release/ideas --config examples/$s.json --out $TRADING_LAB_DATA/derived/engine_runs/$s
 done
+target/release/history build --data $TRADING_LAB_DATA --out $TRADING_LAB_DATA/derived/daily
 target/release/tl-dash --web dash/web/dist --runs examples/runs.json --reports examples
 ```
 
@@ -52,7 +53,7 @@ target/release/history build --data $TRADING_LAB_DATA --out $TRADING_LAB_DATA/de
 target/release/largest --config examples/top100.json --out $TRADING_LAB_DATA/derived/engine_runs/top100
 ```
 
-- **Time and space.** The free plan allows 200 requests a minute. Expect minutes for a few tickers, and roughly half an hour more for `--daily yes`, the daily bars of every listed stock since 2016 (about 1 GB, the history 0.7 GB more). The minute bars of *all* stocks are another matter: more than 100 GB and days of downloading.
+- **Time and space.** The free plan allows 200 requests a minute. Expect ten minutes for a few tickers, and roughly an hour more for `--daily yes`, the daily bars since 2016 of every stock there was, delisted ones too (about 1 GB, the history 0.7 GB more). The minute bars of *all* stocks are another matter: more than 100 GB and days of downloading.
 - **Interrupted?** Run the same command again. More tickers later: `market start` with the new ones.
 - **Keep it up to date** with `market nightly --data $TRADING_LAB_DATA --env ~/alpaca.env`, after the close.
 - **The history** takes about a minute to build and 3 GB of memory. It ends with a list of tests. From Alpaca's data alone two of them fail, with some 80 stocks each that need a look by hand; the program then ends with code 2, and the files are written all the same. Compared with a history that was corrected by hand with SEC filings, it had 96% of the days and the same daily return on 99.98% of these. Your own corrections go into CSV files (`--entries DIR`, described in `prices/src/hand.rs`), each line with its source.

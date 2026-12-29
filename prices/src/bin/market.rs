@@ -1,7 +1,7 @@
 //! Market data from Alpaca, with your own key (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY` in the environment or in the file of `--env`).
 //!
 //! `market start --data DIR [--tickers SPY,QQQ,IWM] [--from 2016] [--daily yes]`: the first download. Trading days, corporate actions and the minute
-//! bars of the tickers; with `--daily yes` also the daily bars of every listed stock. Run it again after an interruption, or with more tickers.
+//! bars of the tickers; with `--daily yes` also the daily bars of every stock there was. Run it again after an interruption, or with more tickers.
 //!
 //! `market nightly --data DIR [--out DIR]`: what came since then. With `--out` it reads `--data` and writes only to the other folder.
 //!

@@ -219,6 +219,9 @@ fn a_first_download_is_enough_for_the_nightly_updates() {
     let listed = |s: &str| json!({"symbol": s, "exchange": "ARCA", "status": "active", "name": s});
     let mut s = Fake { assets: vec![listed("SPY"), listed("QQQ"), listed("OTHER")], ..Default::default() };
     s.actions = vec![("cash_dividends", json!({"id": "a", "symbol": "SPY", "rate": 1, "process_date": "2016-03-18", "ex_date": "2016-03-18"}))];
+    // taken over, and no longer in the asset list
+    s.actions.push(("cash_mergers", json!({"id": "b", "acquiree_symbol": "GONE", "rate": 9, "process_date": "2017-03-20", "effective_date": "2017-03-20"})));
+    s.bars.insert("GONE".into(), vec![("2016-01-05T05:00:00Z".into(), 8.0)]);
     let yesterday = Day(Utc::now().date().0 - 1).to_string();
     for t in ["SPY", "OTHER"] {
         s.bars.insert(t.into(), vec![("2016-01-04T15:00:00Z".into(), 1.0), ("2016-01-05T05:00:00Z".into(), 3.0), (format!("{yesterday}T15:00:00Z"), 2.0)]);
@@ -239,7 +242,7 @@ fn a_first_download_is_enough_for_the_nightly_updates() {
     want = nightly::Wanted { tickers: list(&["QQQ"]), first_year: 2016, daily: true };
     assert_eq!(nightly::start(&s, &store, &want, 2).unwrap(), Vec::<String>::new());
     assert_eq!(store.text("bars/1Min/market/universe.txt").unwrap().unwrap(), "QQQ\nSPY\n");
-    assert_eq!(closes(&store, "bars/1Day/raw/year=2016/part-0000.parquet"), [3.0, 3.0]);
+    assert_eq!(closes(&store, "bars/1Day/raw/year=2016/part-0000.parquet"), [8.0, 3.0, 3.0]);
     assert_eq!(closes(&store, &minute_path("SPY", &yesterday[..7])), [2.0]);
     assert_eq!(nightly::update(&s, &store, 1).unwrap(), Vec::<String>::new());
     assert_eq!(store.names("bars/1Min/raw").unwrap(), ["SPY"]);

@@ -64,6 +64,20 @@ fn listed(assets: &[Object], active: bool) -> BTreeSet<Ticker> {
     assets.iter().filter(ours).filter_map(|a| text(a, "symbol")).filter(|s| plain_ticker(s)).map(Ticker::from).collect()
 }
 
+/// Every ticker there is a trace of: the asset list, over the counter too, and the corporate actions. The asset list alone forgets many companies that
+/// were taken over or delisted, and a test on what is left looks better than it was.
+fn ever_listed(store: &Store, assets: &[Object]) -> Res<BTreeSet<Ticker>> {
+    let mut out: BTreeSet<Ticker> = assets.iter().filter_map(|a| text(a, "symbol")).filter(|s| plain_ticker(s)).map(Ticker::from).collect();
+    for n in store.names("corporate_actions")?.iter().filter(|n| n.ends_with(".parquet")) {
+        let Some(p) = store.find(&format!("corporate_actions/{n}")) else { continue };
+        for o in loose::read(&p)? {
+            let named = o.iter().filter(|(k, _)| k.ends_with("symbol")).filter_map(|(_, v)| v.as_str());
+            out.extend(named.filter(|s| plain_ticker(s)).map(Ticker::from));
+        }
+    }
+    Ok(out)
+}
+
 /// The tickers worth asking for: listed and active ones, and those traded in the last `LIVE_DAYS`.
 fn live(store: &Store, assets: &[Object], now: Utc) -> Res<Vec<Ticker>> {
     let mut out = listed(assets, true);
@@ -305,7 +319,7 @@ pub struct Wanted {
     pub tickers: Vec<Ticker>,
     /// The year from which on.
     pub first_year: i32,
-    /// Also the daily bars of every listed stock, from 2016 on.
+    /// Also the daily bars of every stock there was, delisted ones included, from 2016 on.
     pub daily: bool,
 }
 
@@ -342,8 +356,8 @@ pub fn start(source: &dyn Source, store: &Store, want: &Wanted, workers: usize) 
     failed.extend(bad);
     store.write_text(MINUTE_LISTS[0], &format!("{}\n", all.join("\n")))?;
     if want.daily && sets(store)?.is_empty() {
-        let every: Vec<Ticker> = listed(&list, false).into_iter().collect();
-        store.write_text(&format!("{DAILY}/universe.txt"), &format!("# batch_size=100\n{}\n", every.join("\n")))?;
+        let every: Vec<Ticker> = ever_listed(store, &list)?.into_iter().collect();
+        store.write_text(&format!("{DAILY}/universe.txt"), &format!("# batch_size=200\n{}\n", every.join("\n")))?;
     }
     for s in sets(store)? {
         eprintln!("daily bars of {} tickers", s.tickers.len());
