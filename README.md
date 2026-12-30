@@ -1,19 +1,21 @@
 # open-trading-lab
 
-Test trading strategies on US stocks and funds, on your own computer: download the data, run a strategy through an engine that works like a market, and look at every trade on a chart. Written in Rust, with a small web dashboard.
+Test trading strategies on US stocks and funds, on your own computer: tick by tick on every trade and quote, on minute bars, or on daily prices. Download the bars, run a strategy through an engine that works like a market, and look at every trade on a chart. Written in Rust, with a small web dashboard.
 
 ![The trades of one backtest: sums, gains over time, gains by month and the list](docs/img/trades.png)
 
 *All pictures here show made-up prices (`market demo`), not those of the real funds.*
 
-**The strategies in here are examples.** They come from published papers and textbooks and show how the parts work together. The strategies that work are kept by the author. If you want some tips, [open an issue](https://github.com/ai-briones-lab/open-trading-lab/issues). Nothing here is investment advice, and nothing in here sends orders.
+**The strategies in here are examples.** They come from published papers and textbooks and show how the parts work together. The profitable strategies are kept by the author. If you want some tips, write to [andres@briones.ch](mailto:andres@briones.ch). Nothing here is investment advice, and nothing in here sends orders.
+
+**Planned:** connect an account at a broker, send orders with paper or real money, and watch them in the dashboard. None of this is in the code yet.
 
 ## What is in it
 
 | Folder | What it does |
 |---|---|
 | `prices/` | Downloads from [Alpaca](https://alpaca.markets) with your own free key, keeps the data up to date, and builds a daily history of all US stocks, delisted ones included, corrected for splits, dividends, spin-offs and changes of ticker |
-| `engine/` | Runs strategies on ticks, minute bars or daily prices, with order delays, partial fills, costs, broker's fees and accounts. The same input always gives the same result |
+| `engine/` | Runs strategies tick by tick (every trade and quote), on minute bars or on daily prices, with order delays, partial fills, costs, broker's fees and accounts. The same input always gives the same result |
 | `dash/` | Shows the trades of your backtests, with filters and charts, on `127.0.0.1` |
 | `examples/` | Four strategies with their settings and results |
 
@@ -60,7 +62,7 @@ target/release/largest --config examples/top100.json --out $TRADING_LAB_DATA/der
 
 ### Why no prices are included
 
-Alpaca's agreement does not allow passing on its market data, also not in changed form. So everyone downloads them with a key of their own. Read the [terms](https://alpaca.markets/disclosures/market-data) before you publish anything made from them, or train a model on them.
+The prices are not ours to pass on, so everyone downloads them with a key of their own.
 
 ## The examples
 
@@ -90,7 +92,19 @@ QQQ Range earned less than QQQ itself, and a few big days make its result.
 
 **2026 is locked.** The engine refuses days from 1 January 2026 on, and the dashboard leaves them out. Develop on the years before, and test a finished strategy once on days you have never looked at. When you are ready, change `HOLDOUT_FROM` in `engine/src/replay.rs` and `KEPT_BACK` in `dash/src/trades.rs`.
 
-The tick engine (`tl-engine run`) replays trades and quotes from files in the layout described in `engine/src/replay.rs`. A download of ticks is not included. The rules of time and fills are in `engine/src/engine.rs`.
+## Backtests tick by tick
+
+Minute bars hide what happens inside the minute. The engine can also replay every trade and every quote of a day in the order they happened, as if they arrived live:
+
+- **Delays.** Your strategy sees a trade or quote a little later than it happened, and its order needs time to reach the market. You set each delay.
+- **Real bid and ask.** A market order buys at the ask and sells at the bid, up to the size on offer. The rest waits for the next quotes or is cancelled, as you choose.
+- **Limit orders** rest until real trades fill them. Nobody can know the place in the queue, so there are several fill rules, from strict to generous, to compare.
+- **Trading halts** stop the fills.
+- **Not modelled:** the market's reaction to your order, and offers beyond the best price.
+
+`tl-engine run --data DIR --out DIR` replays the days you hold and writes orders, fills and a summary. As it comes, it runs a small built-in strategy that only shows the mechanics; put your own in its place in `pulse_lanes` (`engine/src/batch.rs`). It answers to `on_trade` and `on_quote`.
+
+**You bring the ticks.** `market` downloads bars only, and the four examples run on minute bars or daily prices. The files the tick engine reads are described in `engine/src/replay.rs`, the exact rules of time and fills in `engine/src/engine.rs`.
 
 ## Tests
 
