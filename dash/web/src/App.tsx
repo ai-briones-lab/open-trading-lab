@@ -2,6 +2,7 @@ import { useRef, useState, type ReactNode } from 'react'
 import { NavLink, Navigate, Route, Routes, useLocation } from 'react-router-dom'
 import { Place, useArrival, useScroll, useTab } from './back'
 import Chart from './Chart'
+import Live from './Live'
 import { ReportPage, Strategies } from './Strategies'
 import Trades from './Trades'
 
@@ -34,6 +35,7 @@ export default function App() {
         <Tab root="/trades" top={top}><Icon d="M4 6h16M4 12h16M4 18h10" />Trades</Tab>
         <Tab root="/strategies" top={top}><Icon d="M5 4h9l5 5v11H5zM9 13h6M9 17h6" />Strategies</Tab>
         <Tab root="/chart" top={top}><Icon d="M7 4v3M7 15v4M5 7h4v8H5zM17 5v4M17 16v3M15 9h4v7h-4z" />Chart</Tab>
+        <Tab root="/live" top={top}><Icon d="M3 12h4l3-8 4 16 3-8h4" />Live</Tab>
         <span className="grow" />
         <ThemeButton onChange={() => setTheme(x => x + 1)} />
       </nav>
@@ -43,6 +45,7 @@ export default function App() {
           <Route path="/strategies" element={<Strategies />} />
           <Route path="/report/*" element={<ReportPage />} />
           <Route path="/chart" element={<Chart key={theme} />} />
+          <Route path="/live" element={<Live />} />
           <Route path="*" element={<Navigate to="/trades" replace />} />
         </Routes></Place.Provider>
       </main>

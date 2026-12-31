@@ -2,9 +2,9 @@
 use crate::http::Fail;
 use crate::trades::{self, Backtests};
 use crate::candles::Charts;
-use crate::{chart, reports};
+use crate::{chart, live, reports};
 use axum::http::{header, HeaderValue, Uri};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +16,8 @@ pub struct Lab {
     pub charts: Charts,
     pub backtests: Backtests,
     pub reports: reports::Reports,
+    /// Whose books the page Live shows.
+    pub trader: Option<live::Trader>,
 }
 
 async fn unknown(uri: Uri) -> Fail {
@@ -32,6 +34,8 @@ pub fn router(lab: Lab, web: &Path) -> Router {
         .route("/reports/{*path}", get(reports::file))
         .route("/candles", get(chart::candles))
         .route("/symbols", get(chart::symbols))
+        .route("/live", get(live::live))
+        .route("/command", post(live::command))
         .fallback(unknown)
         .with_state(Arc::new(lab));
     let fresh = SetResponseHeaderLayer::if_not_present(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));

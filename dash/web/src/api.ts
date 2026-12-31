@@ -19,6 +19,18 @@ export interface Strategy { path: string; title: string; backtests: string[]; ab
 export interface ReportEntry { path: string; title: string; result: boolean; changed: number }
 export interface ReportText { path: string; text: string; changed: number }
 
+export interface Holding { symbol: string; shares: number; paid: number | null; last: number | null; gain: number | null }
+export interface LiveBook {
+  id: string; shadow: boolean; paused: string | null; worth: number; today: number; all: number; trips: number; holds: Holding[]
+  orders: { symbol: string; buys: boolean; shares: number; filled: number }[]
+}
+export interface LiveNow {
+  account: string | null; worth: number | null; cash: number | null; minute: number | null; commands: boolean; books: LiveBook[]
+  trips: { book: string; symbol: string; long: boolean; shares: number; t_in: number; t_out: number; usd: number | null }[]
+  alerts: { t: number; book: string | null; text: string }[]
+}
+export type What = 'pause' | 'resume' | 'sell'
+
 export type Query = Record<string, string | number | null | undefined>
 
 export async function get<T>(path: string, q: Query = {}, signal?: AbortSignal): Promise<T> {
@@ -26,6 +38,11 @@ export async function get<T>(path: string, q: Query = {}, signal?: AbortSignal):
   for (const [k, v] of Object.entries(q)) if (v !== null && v !== undefined && v !== '') p.set(k, String(v))
   const res = await fetch(`api/${path}${p.size ? `?${p}` : ''}`, { signal })
   return read<T>(res)
+}
+
+/** A command to the trader, for one book or all. The header tells the server that it comes from this page. */
+export async function command(what: What, book: string | null): Promise<void> {
+  await read<null>(await fetch('api/command', { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-trading-lab': '1' }, body: JSON.stringify({ what, book }) }))
 }
 
 async function read<T>(res: Response): Promise<T> {

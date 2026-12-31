@@ -15,7 +15,7 @@ export interface Trail { stops: Record<number, Stop>; last: Record<string, Stop>
 
 export const empty = (): Trail => ({ stops: {}, last: {} })
 
-const NAMES: Record<string, string> = { '/trades': 'Trades', '/strategies': 'Strategies', '/chart': 'Chart', '/report': 'Report' }
+const NAMES: Record<string, string> = { '/trades': 'Trades', '/strategies': 'Strategies', '/chart': 'Chart', '/live': 'Live', '/report': 'Report' }
 /** The first part of an address: which page it is. */
 export const page = (at: string) => `/${at.split(/[?/]/)[1] ?? ''}`
 

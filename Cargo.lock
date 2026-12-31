@@ -1216,6 +1216,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tl-engine",
+ "tl-trader",
  "tokio",
  "tower-http",
 ]

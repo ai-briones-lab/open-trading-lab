@@ -17,7 +17,7 @@ Test trading strategies on US stocks and funds, on your own computer: tick by ti
 | `prices/` | Downloads from [Alpaca](https://alpaca.markets) with your own free key, keeps the data up to date, and builds a daily history of all US stocks, delisted ones included, corrected for splits, dividends, spin-offs and changes of ticker. Also records the whole market during the day, and scans it |
 | `engine/` | Runs strategies tick by tick (every trade and quote), on minute bars or on daily prices, with order delays, partial fills, costs, broker's fees and accounts. The same input always gives the same result |
 | `trader/` | Runs the strategies live at Alpaca: every minute prices, decisions, orders, limits on losses, and a record of everything |
-| `dash/` | Shows the trades of your backtests, with filters and charts, on `127.0.0.1` |
+| `dash/` | Shows the trades of your backtests, with filters and charts, and the books of a running trader, on `127.0.0.1` |
 | `examples/` | Four strategies with their settings and results |
 
 ## Try it without a key
@@ -117,6 +117,8 @@ target/release/tl-trader run --setup examples/trader.json --keys ~/alpaca.env --
 target/release/tl-trader status --folder ~/trader                                        # in another terminal
 target/release/tl-trader pause --folder ~/trader --book qqqrange                         # also resume, sell
 ```
+
+**In the dashboard:** start `tl-dash` with `--trader ~/trader` as well, and the page Live shows the books, what they hold, their round trips and alerts. With `--commands on` it also has buttons to pause, resume and sell. It then takes commands from its own page only, opened as `127.0.0.1` or `localhost`; there is no login, so everybody who uses that computer can press them.
 
 - **Orders.** `"orders": "shadow"` fills every order in the record at the price quoted at that moment and sends nothing. `"broker"` sends it to the account of the setup.
 - **Real money** needs `"account": {"real": {"number": "..."}}` with the number of your account, and `--real-money` at the start. You can lose it all, also through an error in this program.
