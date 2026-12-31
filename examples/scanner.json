@@ -1,0 +1,4 @@
+[
+  {"name": "riser", "from": 1, "to": 500, "up": 0.2, "busy": 2, "shares": 500000, "until": 60},
+  {"name": "big_riser", "from": 1, "to": 500, "up": 0.5, "busy": 2, "shares": 500000, "until": 60}
+]

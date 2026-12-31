@@ -1,4 +1,4 @@
-//! All market data: the nightly download (`nightly`, `download`) and the daily price history of every US stock,
+//! All market data: the nightly download (`nightly`, `download`), what is recorded during the day (`record`), and the daily price history of every US stock,
 //! corrected and adjusted, from raw daily bars.
 //!
 //! Order of a build of the history (`build`): raw bars and corporate actions are read (`store`, `actions`); bars become listings, one
@@ -26,6 +26,7 @@ pub mod loose;
 pub mod match_actions;
 pub mod nightly;
 pub mod otc;
+pub mod record;
 pub mod store;
 pub mod tickers;
 pub mod securities;

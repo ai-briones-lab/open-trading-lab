@@ -24,6 +24,7 @@ pub mod minute_days;
 pub mod noise_area;
 pub mod replay;
 pub mod rsi_scalp;
+pub mod scan;
 pub mod sim;
 pub mod strategy;
 pub mod table;

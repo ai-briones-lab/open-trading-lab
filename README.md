@@ -14,7 +14,7 @@ Test trading strategies on US stocks and funds, on your own computer: tick by ti
 
 | Folder | What it does |
 |---|---|
-| `prices/` | Downloads from [Alpaca](https://alpaca.markets) with your own free key, keeps the data up to date, and builds a daily history of all US stocks, delisted ones included, corrected for splits, dividends, spin-offs and changes of ticker |
+| `prices/` | Downloads from [Alpaca](https://alpaca.markets) with your own free key, keeps the data up to date, and builds a daily history of all US stocks, delisted ones included, corrected for splits, dividends, spin-offs and changes of ticker. Also records the whole market during the day, and scans it |
 | `engine/` | Runs strategies tick by tick (every trade and quote), on minute bars or on daily prices, with order delays, partial fills, costs, broker's fees and accounts. The same input always gives the same result |
 | `trader/` | Runs the strategies live at Alpaca: every minute prices, decisions, orders, limits on losses, and a record of everything |
 | `dash/` | Shows the trades of your backtests, with filters and charts, on `127.0.0.1` |
@@ -126,6 +126,21 @@ target/release/tl-trader pause --folder ~/trader --book qqqrange                
 - **Only for the day.** Orders go to the market, and everything is given back two minutes before the close. While the program is not running, nothing protects what is held.
 
 A strategy of your own needs `on_position` (what is really held) and a line in `Rule` (`trader/src/calls.rs`).
+
+## Recording and scanning the whole market
+
+`record` keeps what cannot be downloaded later, or not as it was known then: the minute bars of all stocks as they arrive, trading halts (New York's list), the stocks that Alpaca trades and lends, the shares to borrow at Interactive Brokers with their fee (a public list), and Alpaca's news. `scan` looks for stocks that move, minute by minute, with rules of your own; the recorder does it while it records.
+
+```sh
+target/release/record check --keys ~/alpaca.env                    # asks each list once, stores nothing
+target/release/record run --data $TRADING_LAB_DATA --out ~/recorded --keys ~/alpaca.env --rules examples/scanner.json --delay 16 --per-minute 60
+target/release/scan day --data $TRADING_LAB_DATA --recorded ~/recorded --rules examples/scanner.json --day 2026-12-30 --out finds.csv
+target/release/scan years --data $TRADING_LAB_DATA --rules examples/scanner.json --from 2025-01-02 --to 2025-12-31 --out finds.csv
+```
+
+- They need the daily bars and the history (`market start --daily yes`, `history build`), kept up to date every night. `scan years` also needs the minute bars of the stocks it is to look at.
+- `--delay` is 16 minutes on Alpaca's free plan, 0 on the paid one. The scanner sees a minute when it is over and nothing of what comes later, live as on past days.
+- **The rules** in `examples/scanner.json` are made up, to show the form: a range of prices, how far above yesterday's close, how many shares. Whether what they find is worth trading is for you to test.
 
 ## Tests
 
