@@ -53,6 +53,19 @@ fn log(t: &std::time::Instant, what: &str) {
     eprintln!("{:6.1} s  {what}", t.elapsed().as_secs_f64());
 }
 
+fn asset_list(file: &Path) -> Res<HashMap<Ticker, Asset>> {
+    let t = Table::read(file, &["symbol", "name", "exchange", "status"])?;
+    let (s, name, exchange, status) = (t.text("symbol")?, t.text("name")?, t.text("exchange")?, t.text("status")?);
+    let mut out = HashMap::new();
+    let own = |x: &Option<Ticker>| x.as_ref().map(|x| x.to_string());
+    for i in 0..s.len() {
+        if let Some(s) = &s[i] {
+            out.entry(s.clone()).or_insert_with(|| Asset { name: own(&name[i]), exchange: own(&exchange[i]), status: own(&status[i]), seen: None });
+        }
+    }
+    Ok(out)
+}
+
 impl Input {
     fn at(&self, p: &str) -> PathBuf {
         self.data.join(p)
@@ -68,14 +81,20 @@ impl Input {
         None
     }
 
-    fn assets(&self) -> Res<HashMap<Ticker, Asset>> {
-        let t = Table::read(&self.at("alpaca/assets.parquet"), &["symbol", "name", "exchange", "status"])?;
-        let (s, name, exchange, status) = (t.text("symbol")?, t.text("name")?, t.text("exchange")?, t.text("status")?);
-        let mut out = HashMap::new();
-        let own = |x: &Option<Ticker>| x.as_ref().map(|x| x.to_string());
-        for i in 0..s.len() {
-            if let Some(s) = &s[i] {
-                out.entry(s.clone()).or_insert_with(|| Asset { name: own(&name[i]), exchange: own(&exchange[i]), status: own(&status[i]) });
+    /// The last asset list, and of each ticker that has left the list its last name and exchange, from the lists kept by day.
+    pub fn assets(&self) -> Res<HashMap<Ticker, Asset>> {
+        let mut out = asset_list(&self.at("alpaca/assets.parquet"))?;
+        let folder = self.at("alpaca/assets");
+        let mut kept: Vec<PathBuf> = match folder.exists() {
+            true => std::fs::read_dir(&folder).map_err(|x| format!("{}: {x}", folder.display()))?.map(|f| f.map(|f| f.path()).map_err(|x| x.to_string())).collect::<Res<_>>()?,
+            false => Vec::new(),
+        };
+        kept.retain(|f| f.extension().is_some_and(|x| x == "parquet") && !f.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')));
+        kept.sort();
+        for f in kept.iter().rev() {
+            let day = Day::parse(&f.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default())?;
+            for (t, a) in asset_list(f)? {
+                out.entry(t).or_insert(Asset { status: None, seen: Some(day), ..a });
             }
         }
         Ok(out)

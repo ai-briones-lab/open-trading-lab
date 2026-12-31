@@ -83,6 +83,8 @@ pub struct Asset {
     pub name: Option<String>,
     pub exchange: Option<String>,
     pub status: Option<String>,
+    /// The day of an older list, for a ticker that has left the list since.
+    pub seen: Option<Day>,
 }
 
 /// An action that ends a ticker.
@@ -281,6 +283,7 @@ pub fn listings(bars: &Bars, changes: &Changes, assets: &HashMap<Ticker, Asset>,
             let sid = if n == 1 { t.clone() } else if twice { format!("{t}@{}", first.month()).into() } else { format!("{t}@{}", years[k]).into() };
             let latest = k + 1 == n;
             let asset = if latest { assets.get(t) } else { assets.get(&*format!("{t}_DELISTED")) };
+            let asset = asset.filter(|a| a.seen.is_none_or(|s| s >= first)); // an older list says nothing about a company that came later
             let cusips = changes.cusips.get(t).into_iter().flatten().filter(|(d, _)| d.0 >= first.0 - 30 && d.0 <= end.last.0 + 90);
             let mut l = Listing {
                 sid, symbol: t.clone(), first, last: end.last, bars: p.iter().map(|x| x.rows.len()).sum(), last_close: bars.close[end.rows.end as usize - 1],
