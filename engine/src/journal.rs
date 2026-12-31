@@ -384,6 +384,7 @@ fn read_event(text: &str, ids: &std::collections::HashMap<&str, SymId>) -> Resul
             let class = match w.next() {
                 Some("Regular") => TradeClass::Regular,
                 Some("OddLot") => TradeClass::OddLot,
+                Some("Closing") => TradeClass::Closing,
                 Some("Late") => TradeClass::Late,
                 Some("Special") => TradeClass::Special,
                 Some(_) | None => return Err(NoEvent::Unreadable),

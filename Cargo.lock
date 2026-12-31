@@ -1250,6 +1250,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tl-trader"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tl-engine",
+ "ureq",
+]
+
+[[package]]
 name = "tokio"
 version = "1.55.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

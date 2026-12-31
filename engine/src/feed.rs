@@ -98,14 +98,15 @@ impl<F: Feed> Feed for Quiet<F> {
 /// - Special: `C` cash, `N` next day, `R` seller, `V` contingent, `4` derivatively priced, `7` qualified contingent,
 ///   `H` price variation, `B` `W` average price and bunched, `M` `Q` official close and open, `9` corrected close.
 ///
-/// Late wins when both apply, then special. An odd lot is `I`. Everything else is regular, extended hours (`T`) included.
+/// Late wins when both apply, then special. An odd lot is `I`, also in an auction; `6` is the closing auction. Everything else is regular, extended hours (`T`) included.
 pub fn classify(conditions: &str) -> TradeClass {
     let mut class = TradeClass::Regular;
     for c in conditions.split(',').map(str::trim) {
         match c {
             "Z" | "U" | "L" | "G" | "P" | "2" | "3" => return TradeClass::Late,
             "C" | "N" | "R" | "V" | "4" | "7" | "H" | "B" | "W" | "M" | "Q" | "9" => class = TradeClass::Special,
-            "I" if class == TradeClass::Regular => class = TradeClass::OddLot,
+            "6" if class == TradeClass::Regular => class = TradeClass::Closing,
+            "I" if class.sets_last() => class = TradeClass::OddLot,
             _ => {}
         }
     }

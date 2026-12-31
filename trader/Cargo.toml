@@ -1,0 +1,18 @@
+[package]
+name = "tl-trader"
+version = "0.1.0"
+edition = "2021"
+description = "Trades strategies on a broker's account, paper or real: live prices, orders, books, limits and a record of everything"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+tl-engine = { path = "../engine" }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+ureq = { version = "3", default-features = false, features = ["rustls", "gzip"] }
+
+[lints.rust]
+warnings = "deny"
+unsafe_code = "forbid"
+

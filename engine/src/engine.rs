@@ -48,7 +48,7 @@
 //! **Days.** A run can go over many days. `Phase::Day` ends every quote in force; `Phase::Open` and `Close` bound regular trading, outside which
 //! `Till` orders with `Hours::Regular` neither fill nor count. A split, a new ticker or the end of a stock ends its orders (`Removed`), changes or pays
 //! what is held, and only then the strategies hear of it. **Bars** fill resting orders of a floor by `BarRule`, after the minute is over;
-//! with `BarRule::market` they also fill market orders and `AtClose` (`run_bars`: strategies without money). Without it `AtClose` gets the last regular print, odd lots apart.
+//! with `BarRule::market` they also fill market orders and `AtClose` (`run_bars`: strategies without money). Without it `AtClose` waits for the closing auction.
 //! Where ticks and bars of the same minute both come, both would fill: a feed gives one or the other for a stock and day.
 //!
 //! **Logbook.** `run_logged` writes down every event before anybody acts on it and everything a floor does before it takes effect (`journal`), so a run

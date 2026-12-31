@@ -63,7 +63,10 @@ fn sell(qty: u32, price: f64, until: Ts) -> NewOrder {
 }
 
 /// Runs over days 0 to 9 with bars before the first order, so that a price is known; a third of what trades beyond a limit is ours.
-fn run(orders: Vec<(Ts, NewOrder)>, mut events: Vec<Event>) -> (FloorResult, Vec<String>) {
+fn run(orders: Vec<(Ts, NewOrder)>, events: Vec<Event>) -> (FloorResult, Vec<String>) {
+    run_with(BarRule::both(0.25), orders, events)
+}
+fn run_with(rule: BarRule, orders: Vec<(Ts, NewOrder)>, mut events: Vec<Event>) -> (FloorResult, Vec<String>) {
     events.push(bar(at(0, 9, 35), 10.0, 10.0, 100.0));
     let heard = Arc::new(Mutex::new(vec![]));
     let limits = Limits { order: 1.0, stock: 1.0, from_price: 0.5, orders_a_minute: 100, market_room: None, day_loss: None };
@@ -72,7 +75,7 @@ fn run(orders: Vec<(Ts, NewOrder)>, mut events: Vec<Event>) -> (FloorResult, Vec
         name: "days".into(),
         delays: Delays { feed: 0, decide: 0, order: 0, report: 0 },
         rules: FillRules { market: MarketRule::RestUnfilled, limit: LimitRule::MiddleOrQuote, stale_after: None },
-        bars: Some(BarRule::both(0.25)),
+        bars: Some(rule),
         house: House::new(BTreeMap::from([(ACC, account)]), None),
         stocks: vec![X],
         seats: vec![Seat { account: ACC, id: S, strategy: Box::new(Orders { at: orders, heard: heard.clone() }) }],
@@ -176,6 +179,29 @@ fn an_order_that_waited_for_the_open_gets_the_price_of_the_opening_not_its_limit
     let events = [day(0), day(1), vec![bar(at(0, 15, 52), 9.0, 9.0, 1e5), quote, bar(at(1, 9, 30), 13.0, 15.0, 1e5)]].concat();
     let f = fills(&run(orders, events).0);
     assert_eq!([(f[1].1, f[1].2), (f[2].1, f[2].2)], [(60, 14.0), (40, 13.0)]);
+}
+
+#[test]
+fn an_opening_is_charged_as_waiting_only_where_the_rule_says_so() {
+    let orders = vec![(at(0, 15, 51), buy(100, 10.0, at(0, 16, 0))), (at(0, 15, 59), sell(100, 12.0, at(9, 16, 0)))];
+    let quote = Event::Quote(Quote { ts: at(1, 9, 30) + SEC, sym: 0, bid: 14.0, ask: 14.5, bid_size: 60, ask_size: 500 });
+    let events = [day(0), day(1), vec![bar(at(0, 15, 52), 9.0, 9.0, 1e5), quote, bar(at(1, 9, 30), 13.0, 15.0, 1e5)]].concat();
+    let f = |opening_waits| fills(&run_with(BarRule { opening_waits, ..BarRule::both(0.25) }, orders.clone(), events.clone()).0);
+    let (took, waited) = (f(false), f(true));
+    let same = |x: &[(Ts, u32, f64, Role)]| x.iter().map(|f| (f.0, f.1, f.2)).collect::<Vec<_>>();
+    assert_eq!(same(&took), same(&waited));
+    assert_eq!((took[1].3, took[2].3, waited[1].3, waited[2].3), (Role::Took, Role::Took, Role::Waited, Role::Waited));
+}
+
+#[test]
+fn an_opening_beyond_the_limit_pays_only_the_limit_where_the_side_asks_for_it() {
+    let orders = vec![(at(0, 15, 51), buy(100, 10.0, at(1, 16, 0))), (at(1, 15, 59), sell(100, 12.0, at(9, 16, 0)))];
+    let quote = Event::Quote(Quote { ts: at(2, 9, 30) + SEC, sym: 0, bid: 14.0, ask: 14.5, bid_size: 60, ask_size: 500 });
+    let events = [day(0), day(1), day(2), vec![bar(at(1, 9, 30), 8.0, 9.0, 1e5), quote, bar(at(2, 9, 30), 13.0, 15.0, 1e5)]].concat();
+    let sell_only = BarRule { sell: BarShare { limit_only: true, ..BarRule::both(0.25).sell }, ..BarRule::both(0.25) };
+    let f = |rule| fills(&run_with(rule, orders.clone(), events.clone()).0).iter().map(|f| (f.1, f.2)).collect::<Vec<_>>();
+    assert_eq!(f(BarRule::both(0.25)), vec![(100, 9.0), (60, 14.0), (40, 13.0)]);
+    assert_eq!(f(sell_only), vec![(100, 9.0), (60, 12.0), (40, 12.0)]);
 }
 
 #[test]

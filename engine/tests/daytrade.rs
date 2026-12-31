@@ -1,6 +1,8 @@
 //! The day strategies on made-up minutes with known answers.
 use std::sync::Arc;
+use std::collections::BTreeMap;
 use tl_engine::calendar::{Day, Session, CLOSE, EARLY, OPEN};
+use tl_engine::daytrade::Days;
 use tl_engine::engine::*;
 use tl_engine::feed::VecFeed;
 use tl_engine::ideas::{trips, Trip};
@@ -88,4 +90,19 @@ fn what_comes_later_changes_no_order_before() {
     let first = |t: Vec<Trip>| (t[0].opened, t[0].entry, t[0].shares, t[0].side);
     assert_eq!(first(rsi(1, path(10.0))), first(rsi(1, path(900.0))));
     assert_eq!(first(vwap(CLOSE, path(10.0))), first(vwap(CLOSE, path(900.0))));
+}
+
+/// As the paper trader: all that the book owns, today's gains included, in whole shares; given back in the minute that begins two before the close.
+#[test]
+fn a_book_like_the_paper_trader_trades_with_what_it_owns_and_leaves_two_minutes_before_the_close() {
+    for close in [CLOSE, 780] {
+        // long at 101 from 9:31, short at 110 from 11:00; the turn that the last minute before 15:58 asks for is none
+        let price = move |m: i64| Some(if m == OPEN { 100.0 } else if m < 660 { 101.0 + (m - OPEN) as f64 / 100.0 } else if m < close - 3 { 90.0 } else { 200.0 });
+        let paper = |day: Day| run(close, price, move |s| Box::new(VwapTrend::new(1e4, Days::as_paper(s, BTreeMap::from([(day, 5000.0)])))));
+        let t = paper(DAY);
+        assert_eq!(short(&t).iter().map(|t| (t.0, t.1, t.2)).collect::<Vec<_>>(), vec![(Side::Buy, 572, 661), (Side::Sell, 661, close - 2)]);
+        // 5000 / 101.01, then what is left after the fall from 101.02 to 90
+        assert_eq!((t[0].shares, t[1].shares), (49, ((5000.0 - 49.0 * (101.02 - 90.0)) / 90.0) as u32));
+        assert_eq!(paper(Day(DAY.0 - 1)).len(), 0, "a day on which its worth is not known");
+    }
 }

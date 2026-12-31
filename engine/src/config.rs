@@ -55,7 +55,9 @@ impl Config {
         Day::parse(self.text(key)?)
     }
     pub fn bar_share(&self, key: &str) -> Res<BarShare> {
-        Ok(BarShare { share: self.number(&format!("{key}.share"))?, whole: self.yes(&format!("{key}.whole"))? })
+        let limit_only = format!("{key}.limit_only");
+        let limit_only = self.has(&limit_only) && self.yes(&limit_only)?;
+        Ok(BarShare { share: self.number(&format!("{key}.share"))?, whole: self.yes(&format!("{key}.whole"))?, limit_only })
     }
 }
 

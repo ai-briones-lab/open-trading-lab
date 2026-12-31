@@ -7,11 +7,10 @@
 //!
 //! All that is used was known at the check: bars are seen when they are over, and the day enters the means and deviations at its close.
 use crate::calendar::{Session, OPEN};
-use crate::daytrade::{Days, Stance, LEAVE};
+use crate::daytrade::{Days, Stance};
 use crate::strategy::{Ctx, Strategy};
 use crate::types::*;
 use std::collections::VecDeque;
-use std::sync::Arc;
 
 /// Daily returns behind `Steady`.
 const RETURNS: usize = 14;
@@ -82,29 +81,29 @@ impl Rules {
 }
 
 impl NoiseArea {
-    /// `sessions`: all trading days of the run.
-    pub fn new(rules: Rules, sessions: Arc<[Session]>) -> NoiseArea {
+    pub fn new(rules: Rules, days: impl Into<Days>) -> NoiseArea {
         assert!(rules.every > 0, "checks are minutes apart");
-        NoiseArea { rules, days: Days::new(sessions), today: None, names: Vec::new() }
+        NoiseArea { rules, days: days.into(), today: None, names: Vec::new() }
     }
 
-    fn check(&mut self, k: usize, close: i64, ctx: &mut Ctx) {
+    fn check(&mut self, k: usize, s: Session, ctx: &mut Ctx) {
         let minute = self.rules.minute(k);
         for (sym, n) in self.names.iter_mut().enumerate() {
             let Some(open) = n.open else { continue };
             n.moves.resize(k, None);
             n.moves.push(Some((n.last / open - 1.0).abs()));
-            if minute > close - HALF_HOUR {
+            if minute > s.close - HALF_HOUR {
                 continue; // noted for the days to come
             }
-            let (Some(side), Some(dollars)) = (n.side(k, open, &self.rules), n.size(&self.rules)) else { continue };
-            n.stance.turn(sym as SymId, side, dollars, n.last, ctx);
+            let dollars = self.days.dollars(self.rules.dollars, s.day, &n.stance, n.last);
+            let (Some(side), Some(dollars), Some(part)) = (n.side(k, open, &self.rules), dollars, n.part(&self.rules)) else { continue };
+            n.stance.turn(sym as SymId, side, dollars * part, n.last, ctx);
         }
     }
 
     fn leave(&mut self, ctx: &mut Ctx) {
         for (sym, n) in self.names.iter_mut().enumerate() {
-            n.stance.leave(sym as SymId, ctx);
+            n.stance.leave(sym as SymId, &self.days, ctx);
         }
     }
 }
@@ -126,15 +125,16 @@ impl OneName {
         Some((self.last > above) as i64 - (self.last < below) as i64)
     }
 
-    fn size(&self, r: &Rules) -> Option<f64> {
-        let Some(s) = r.steady else { return Some(r.dollars) };
+    /// Of the dollars of a position.
+    fn part(&self, r: &Rules) -> Option<f64> {
+        let Some(s) = r.steady else { return Some(1.0) };
         if self.returns.len() < RETURNS {
             return None;
         }
         let n = self.returns.len() as f64;
         let mean = self.returns.iter().sum::<f64>() / n;
         let deviation = (self.returns.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0)).sqrt();
-        Some(r.dollars * (s.daily / deviation).min(s.most))
+        Some((s.daily / deviation).min(s.most))
     }
 
     fn end_day(&mut self, days: usize) {
@@ -169,7 +169,8 @@ impl Strategy for NoiseArea {
                 for (k, minute) in (0..).map(|k| (k, self.rules.minute(k))).take_while(|&(_, m)| m <= s.close) {
                     ctx.timer(s.day.at(minute), k as u64);
                 }
-                ctx.timer(s.day.at(s.close - LEAVE), LEAVE_TAG);
+                self.names.iter_mut().for_each(|n| n.stance.new_day());
+                ctx.timer(self.days.leave(s), LEAVE_TAG);
             }
             Phase::Close => {
                 self.today = None;
@@ -181,7 +182,7 @@ impl Strategy for NoiseArea {
     fn on_timer(&mut self, _: Ts, tag: u64, ctx: &mut Ctx) {
         match self.today {
             Some(_) if tag == LEAVE_TAG => self.leave(ctx),
-            Some(s) => self.check(tag as usize, s.close, ctx),
+            Some(s) => self.check(tag as usize, s, ctx),
             None => {}
         }
     }
@@ -212,5 +213,9 @@ impl Strategy for NoiseArea {
 
     fn on_done(&mut self, order: OrderId, _: u32, _: Done, _: &mut Ctx) {
         self.names.iter_mut().any(|n| n.stance.done(order));
+    }
+
+    fn on_position(&mut self, sym: SymId, shares: i64, _: &mut Ctx) {
+        self.names[sym as usize].stance.is(shares);
     }
 }

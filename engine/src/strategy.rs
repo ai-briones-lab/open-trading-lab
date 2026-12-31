@@ -32,6 +32,9 @@ pub trait Strategy: Send {
     fn on_fill(&mut self, f: &Fill, ctx: &mut Ctx) {}
     /// `filled` is the total quantity filled. Comes after the last `on_fill` of the order.
     fn on_done(&mut self, order: OrderId, filled: u32, why: Done, ctx: &mut Ctx) {}
+    /// What is really held of a stock, below nothing: short. Said from outside when no order of the strategy is on its way: a trader that begins in the
+    /// middle of a day, or something sold by hand. A run on stored prices never says it.
+    fn on_position(&mut self, sym: SymId, shares: i64, ctx: &mut Ctx) {}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -185,7 +185,8 @@ fn condition_codes() {
     for c in ["@,T,I", "@,F,T,I", " ,I"] {
         assert_eq!(classify(c), TradeClass::OddLot, "{c:?}");
     }
-    for c in ["@", " ,F", "@,O,X", "@,6,X", " ,5", ""] {
+    assert_eq!([classify("@,6,X"), classify("@,6,I"), classify("@,6,M")], [TradeClass::Closing, TradeClass::OddLot, TradeClass::Special]);
+    for c in ["@", " ,F", "@,O,X", " ,5", ""] {
         assert_eq!(classify(c), TradeClass::Regular, "{c:?}");
     }
     for c in ["@,Z", " ,F,Z", "@,U", "@,U,I", "@,P", "@,4,Z"] {

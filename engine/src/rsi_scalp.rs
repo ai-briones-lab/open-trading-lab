@@ -1,13 +1,12 @@
 //! Against a fast move, on minute bars: Wilder's relative strength of the last `PERIOD` steps of `minutes`. Below `LOW` long, above `HIGH` short, and
-//! back at `MIDDLE` out. From `LEAVE` minutes before the close nothing is begun or ended any more; out at the close.
+//! back at `MIDDLE` out. `Days` says when it leaves and with how much it trades.
 //!
 //! The steps go on over the nights: the first of a day compares with the last price of the day before, in today's shares. A step without a trade is a
 //! step without a change; before a stock's first trade of the day there are none. With steps of one minute only a minute that traded decides.
 use crate::calendar::{Session, OPEN};
-use crate::daytrade::{Days, Stance, LEAVE};
+use crate::daytrade::{Days, Stance};
 use crate::strategy::{Ctx, Strategy};
 use crate::types::*;
-use std::sync::Arc;
 
 const PERIOD: u32 = 14;
 const LOW: f64 = 30.0;
@@ -73,20 +72,21 @@ fn wanted(side: i64, strength: f64) -> Option<i64> {
 }
 
 impl RsiScalp {
-    pub fn new(rules: Rules, sessions: Arc<[Session]>) -> RsiScalp {
+    pub fn new(rules: Rules, days: impl Into<Days>) -> RsiScalp {
         assert!(rules.minutes > 0, "a step has minutes");
-        RsiScalp { rules, days: Days::new(sessions), today: None, names: Vec::new() }
+        RsiScalp { rules, days: days.into(), today: None, names: Vec::new() }
     }
 
-    fn step(&mut self, may_trade: bool, ctx: &mut Ctx) {
+    fn step(&mut self, s: Session, may_trade: bool, ctx: &mut Ctx) {
         for (sym, n) in self.names.iter_mut().enumerate() {
             let Some(last) = n.last else { continue };
             let strength = n.strength.step(last);
             let traded = std::mem::take(&mut n.fresh);
             let Some(strength) = strength else { continue };
             if may_trade && (traded || self.rules.minutes > 1) {
-                if let Some(side) = wanted(n.stance.side(), strength) {
-                    n.stance.turn(sym as SymId, side, self.rules.dollars, last, ctx);
+                let dollars = self.days.dollars(self.rules.dollars, s.day, &n.stance, last);
+                if let (Some(side), Some(dollars)) = (wanted(n.stance.side(), strength), dollars) {
+                    n.stance.turn(sym as SymId, side, dollars, last, ctx);
                 }
             }
         }
@@ -106,7 +106,8 @@ impl Strategy for RsiScalp {
             Phase::Open => {
                 let s = self.days.session(ctx.now());
                 self.today = Some(s);
-                ctx.timer(s.day.at(s.close - LEAVE), LEAVE_TAG);
+                self.names.iter_mut().for_each(|n| n.stance.new_day());
+                ctx.timer(self.days.leave(s), LEAVE_TAG);
                 for minute in (OPEN..=s.close).step_by(self.rules.minutes as usize).skip(1) {
                     ctx.timer(s.day.at(minute), minute as u64);
                 }
@@ -122,10 +123,10 @@ impl Strategy for RsiScalp {
         let Some(s) = self.today else { return };
         if tag == LEAVE_TAG {
             for (sym, n) in self.names.iter_mut().enumerate() {
-                n.stance.leave(sym as SymId, ctx);
+                n.stance.leave(sym as SymId, &self.days, ctx);
             }
         } else {
-            self.step((tag as i64) < s.close - LEAVE, ctx);
+            self.step(s, s.day.at(tag as i64) < self.days.leave(s), ctx);
         }
     }
 
@@ -148,6 +149,10 @@ impl Strategy for RsiScalp {
 
     fn on_done(&mut self, order: OrderId, _: u32, _: Done, _: &mut Ctx) {
         self.names.iter_mut().any(|n| n.stance.done(order));
+    }
+
+    fn on_position(&mut self, sym: SymId, shares: i64, _: &mut Ctx) {
+        self.names[sym as usize].stance.is(shares);
     }
 }
 

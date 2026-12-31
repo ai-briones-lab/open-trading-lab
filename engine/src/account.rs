@@ -348,6 +348,11 @@ impl Account {
         self.held.get(&(stock, strategy)).copied()
     }
 
+    /// All money, that of open orders included.
+    pub fn cash(&self) -> Usd {
+        self.cash
+    }
+
     /// Money that no open order and no short needs.
     pub fn free(&self) -> Usd {
         let free = self.cash - self.open.values().map(|o| o.aside).sum();

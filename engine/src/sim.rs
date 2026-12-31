@@ -11,6 +11,8 @@ pub const ARRIVE: u8 = 0;
 const EXPIRE: u8 = 1;
 /// An order that arrives this soon after a minute began still gets its opening price: a bar does not show what came a moment later.
 const AT_ONCE: Ts = SEC;
+/// So long after the close an order waits for the closing auction, then it gets the last price of regular trading.
+const AUCTION: Ts = 10 * MINUTE;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderRecord {
@@ -355,22 +357,18 @@ impl SimBroker {
         })
     }
 
-    /// The end of regular trading: orders for the close, and on bars also the market orders that found no minute.
+    /// The end of regular trading. On bars, orders for the close get the last price now, and market orders that found no minute end; on ticks the former wait for the auction.
     fn at_the_close(&mut self, now: Ts) {
         let bars = self.half_spread();
-        let half = bars.unwrap_or(0.0); // a closing price has no spread; on bars the run says what it costs
         for sym in 0..self.syms.len() {
-            let price = self.syms[sym].last_price.take();
-            for id in std::mem::take(&mut self.syms[sym].at_close) {
-                let Some(price) = price else {
-                    self.close(id, Done::NoQuote, now);
-                    continue;
-                };
-                let n = self.can(id);
-                if n > 0 {
-                    self.fill(id, n, worse(self.orders[Self::idx(id)].order.side, price, half), now, None, Role::Took);
+            let price = self.syms[sym].last_price;
+            for id in self.syms[sym].at_close.clone() {
+                match (price, bars) {
+                    (None, _) => self.close(id, Done::NoQuote, now),
+                    // a closing price has no spread; the run says what it costs
+                    (Some(p), Some(half)) => self.fill_at_close(id, worse(self.orders[Self::idx(id)].order.side, p, half), now),
+                    (Some(_), None) => self.expiries.push(Reverse((now + AUCTION, id))),
                 }
-                self.close(id, if self.left[Self::idx(id)] == 0 { Done::Filled } else { Done::NothingLeft }, now);
             }
             if bars.is_some() {
                 for id in std::mem::take(&mut self.syms[sym].waiting) {
@@ -378,6 +376,23 @@ impl SimBroker {
                 }
             }
         }
+    }
+
+    /// One closing auction, one price: for every order it had the shares for. A smaller one is another exchange's.
+    fn at_the_auction(&mut self, t: &Trade) {
+        for id in self.syms[t.sym as usize].at_close.clone() {
+            if self.can(id) <= t.size {
+                self.fill_at_close(id, t.price, t.ts);
+            }
+        }
+    }
+
+    fn fill_at_close(&mut self, id: OrderId, price: f64, now: Ts) {
+        let n = self.can(id);
+        if n > 0 {
+            self.fill(id, n, price, now, None, Role::Took);
+        }
+        self.close(id, if self.left[Self::idx(id)] == 0 { Done::Filled } else { Done::NothingLeft }, now);
     }
 
     fn on_bar(&mut self, b: &Bar, rule: BarRule) {
@@ -414,7 +429,10 @@ impl SimBroker {
                 Side::Sell => near > limit + EPS,
             };
             let at_open = gap && began == self.opened && arrived < self.opened;
-            let (price, role) = if at_open { (near, Role::Took) } else { (limit, Role::Waited) };
+            let (price, role) = match at_open {
+                true => (if rule.limit_only { limit } else { near }, self.at_opening()),
+                false => (limit, Role::Waited),
+            };
             let used = &mut taken[(o.side == Side::Sell) as usize];
             let ours = (rule.share * dollars * part - *used).clamp(0.0, self.can(id) as f64 * price);
             *used += ours;
@@ -434,6 +452,15 @@ impl SimBroker {
     /// Whether the order waited for the open and meets the market now, in the opening minute: a quote beyond its limit is an opening beyond it.
     fn meets_opening(&self, i: usize, now: Ts) -> bool {
         self.bars.is_some() && self.orders[i].arrived < self.opened && now < self.opened + MINUTE
+    }
+
+    fn at_opening(&self) -> Role {
+        if self.bars.is_some_and(|b| b.opening_waits) { Role::Waited } else { Role::Took }
+    }
+
+    /// `BarShare::limit_only` of this side.
+    fn pays_limit_only(&self, side: Side) -> bool {
+        self.bars.is_some_and(|b| if side == Side::Buy { b.buy.limit_only } else { b.sell.limit_only })
     }
 
     /// The quote an order arriving at `now` can trade on, or why there is none. Checks in the order of the module text.
@@ -584,7 +611,11 @@ impl Broker for SimBroker {
             }
         } else if let Some(Reverse((now, id))) = self.expiries.pop() {
             if self.is_open(id) {
-                self.close(id, Done::Expired, now);
+                let o = self.orders[Self::idx(id)].order;
+                match self.syms[o.sym as usize].last_price {
+                    Some(price) if o.kind == OrderKind::AtClose => self.fill_at_close(id, price, now),
+                    Some(_) | None => self.close(id, Done::Expired, now),
+                }
                 self.settle(now);
             }
         }
@@ -610,6 +641,7 @@ impl SimBroker {
                 Phase::Day => {
                     (self.closed_hours, self.over) = (true, false);
                     for s in &mut self.syms {
+                        s.last_price = None;
                         s.in_force = InForce::Nothing;
                         s.offer = None;
                     }
@@ -676,7 +708,10 @@ impl SimBroker {
                         let n = can.min(offer.left);
                         if n > 0 {
                             offer.left -= n;
-                            let (price, role) = if self.meets_opening(i, q.ts) { (far, Role::Took) } else { (price, Role::Waited) };
+                            let (price, role) = match self.meets_opening(i, q.ts) {
+                                true => (if self.pays_limit_only(o.side) { price } else { far }, self.at_opening()),
+                                false => (price, Role::Waited),
+                            };
                             self.fill(id, n, price, q.ts, Some(q), role);
                         }
                     }
@@ -688,7 +723,10 @@ impl SimBroker {
                 }
             }
             Event::Trade(t) => {
-                if t.class == TradeClass::Regular && !self.closed_hours && self.half_spread().is_none() {
+                if t.class == TradeClass::Closing && self.over {
+                    self.at_the_auction(&t);
+                }
+                if t.class.sets_last() && !self.closed_hours && self.half_spread().is_none() {
                     self.syms[t.sym as usize].last_price = Some(t.price);
                 }
                 let s = &self.syms[t.sym as usize];
@@ -720,7 +758,7 @@ impl SimBroker {
                 }
                 resting.retain(|&id| !self.closed[Self::idx(id)]);
                 self.syms[t.sym as usize].resting = resting;
-                if t.class == TradeClass::Regular {
+                if t.class.sets_last() {
                     self.stops_at(&t);
                 }
             }

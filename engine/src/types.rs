@@ -43,6 +43,8 @@ pub enum TradeClass {
     Regular,
     /// The same but for the last price: no stop goes by it, no closing price, and no bar has it as its high or low.
     OddLot,
+    /// The closing auction of an exchange: a trade like others, and what orders for the close get.
+    Closing,
     /// Reported late or out of sequence: carries an old time but was not visible then.
     Late,
     /// Not a trade at the market of that moment (average price, derivative, cash, official open/close, ...).
@@ -53,8 +55,16 @@ impl TradeClass {
     /// A trade at the market of its moment, of any size.
     pub fn at_market(self) -> bool {
         match self {
-            TradeClass::Regular | TradeClass::OddLot => true,
+            TradeClass::Regular | TradeClass::OddLot | TradeClass::Closing => true,
             TradeClass::Late | TradeClass::Special => false,
+        }
+    }
+
+    /// Sets the last price, and with it stops, the high and the low.
+    pub fn sets_last(self) -> bool {
+        match self {
+            TradeClass::Regular | TradeClass::Closing => true,
+            TradeClass::OddLot | TradeClass::Late | TradeClass::Special => false,
         }
     }
 }
@@ -168,8 +178,8 @@ pub enum Side {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum OrderKind {
     Market,
-    /// Market at the close of regular trading: with `BarRule::market` the closing price of the day's bars, else the last regular print, odd lots apart, before `Phase::Close`, which stands
-    /// for the closing auction. Taken from the beginning of the day (`Phase::Day`) on. A feed without phases has no close.
+    /// Market at the close of regular trading: with `BarRule::market` the closing price of the day's bars, on ticks
+    /// that of the first closing auction that traded at least as many shares, and when none comes within ten minutes the last regular print, odd lots apart. Taken from the beginning of the day (`Phase::Day`) on. A feed without phases has no close.
     AtClose,
     /// Rests at the limit until filled, cancelled or `ttl` after it reached the market.
     Limit { price: f64, ttl: Ts },
@@ -289,6 +299,8 @@ pub struct BarRule {
     pub sell: BarShare,
     /// Half the spread as a part of the price. `None`: market orders and stops need ticks.
     pub market: Option<f64>,
+    /// What an order that waited overnight gets at the opening is charged as waiting, not as taking. The auction's own fee lies between the two.
+    pub opening_waits: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -296,13 +308,15 @@ pub struct BarShare {
     pub share: f64,
     /// Only a minute that traded wholly beyond the limit counts: the stricter proof.
     pub whole: bool,
+    /// An opening beyond the limit pays the limit too, never better: the cautious assumption, since what an opening pays a small order is not known.
+    pub limit_only: bool,
 }
 
 impl BarRule {
     /// The same for both sides, a minute counts with the part of it that lies beyond the limit.
     pub fn both(share: f64) -> BarRule {
-        let s = BarShare { share, whole: false };
-        BarRule { buy: s, sell: s, market: None }
+        let s = BarShare { share, whole: false, limit_only: false };
+        BarRule { buy: s, sell: s, market: None, opening_waits: false }
     }
 }
 

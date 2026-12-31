@@ -1,0 +1,9 @@
+{
+  "account": {"paper": {}},
+  "prices": "free",
+  "books": {
+    "qqqrange": {"strategy": {"noise_area": {"exit": "vwap"}}, "tickers": ["QQQ"], "dollars": 40000, "orders": "shadow"},
+    "spytrend": {"strategy": {"vwap_trend": {}}, "tickers": ["SPY"], "dollars": 30000, "orders": "shadow"},
+    "iwmdip": {"strategy": {"rsi_scalp": {"minutes": 5}}, "tickers": ["IWM"], "dollars": 30000, "orders": "shadow"}
+  }
+}

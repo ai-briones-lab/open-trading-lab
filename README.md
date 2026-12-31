@@ -1,14 +1,14 @@
 # open-trading-lab
 
-Test trading strategies on US stocks and funds, on your own computer: tick by tick on every trade and quote, on minute bars, or on daily prices. Download the bars, run a strategy through an engine that works like a market, and look at every trade on a chart. Written in Rust, with a small web dashboard.
+Test trading strategies on US stocks and funds, on your own computer: tick by tick on every trade and quote, on minute bars, or on daily prices. Download the bars, run a strategy through an engine that works like a market, and look at every trade on a chart. A trader runs the same strategies live, on a paper account or with real money. Written in Rust, with a small web dashboard.
 
 ![The trades of one backtest: sums, gains over time, gains by month and the list](docs/img/trades.png)
 
 *All pictures here show made-up prices (`market demo`), not those of the real funds.*
 
-**The strategies in here are examples.** They come from published papers and textbooks and show how the parts work together. The profitable strategies are kept by the author. If you want some tips, write to [andres@briones.ch](mailto:andres@briones.ch). Nothing here is investment advice, and nothing in here sends orders.
+**The strategies in here are examples.** They come from published papers and textbooks and show how the parts work together. The profitable strategies are kept by the author. If you want some tips, write to [andres@briones.ch](mailto:andres@briones.ch). Nothing here is investment advice.
 
-**Planned:** connect an account at a broker, send orders with paper or real money, and watch them in the dashboard. None of this is in the code yet.
+**New: a trader** for an account at Alpaca (below). It is young: tested against a made-up broker, not yet with orders at the real one. Begin with `shadow` books, which send none.
 
 ## What is in it
 
@@ -16,6 +16,7 @@ Test trading strategies on US stocks and funds, on your own computer: tick by ti
 |---|---|
 | `prices/` | Downloads from [Alpaca](https://alpaca.markets) with your own free key, keeps the data up to date, and builds a daily history of all US stocks, delisted ones included, corrected for splits, dividends, spin-offs and changes of ticker |
 | `engine/` | Runs strategies tick by tick (every trade and quote), on minute bars or on daily prices, with order delays, partial fills, costs, broker's fees and accounts. The same input always gives the same result |
+| `trader/` | Runs the strategies live at Alpaca: every minute prices, decisions, orders, limits on losses, and a record of everything |
 | `dash/` | Shows the trades of your backtests, with filters and charts, on `127.0.0.1` |
 | `examples/` | Four strategies with their settings and results |
 
@@ -105,6 +106,26 @@ Minute bars hide what happens inside the minute. The engine can also replay ever
 `tl-engine run --data DIR --out DIR` replays the days you hold and writes orders, fills and a summary. As it comes, it runs a small built-in strategy that only shows the mechanics; put your own in its place in `pulse_lanes` (`engine/src/batch.rs`). It answers to `on_trade` and `on_quote`.
 
 **You bring the ticks.** `market` downloads bars only, and the four examples run on minute bars or daily prices. The files the tick engine reads are described in `engine/src/replay.rs`, the exact rules of time and fills in `engine/src/engine.rs`.
+
+## Trading live
+
+`tl-trader` asks the same strategy objects that the engine tests what they want, every minute of the session, and brings each **book** (a strategy with its own tickers and money) there. The books and the account are in one file, see `examples/trader.json`.
+
+```sh
+target/release/tl-trader check --setup examples/trader.json --keys ~/alpaca.env          # account, hours, prices; sends nothing
+target/release/tl-trader run --setup examples/trader.json --keys ~/alpaca.env --folder ~/trader
+target/release/tl-trader status --folder ~/trader                                        # in another terminal
+target/release/tl-trader pause --folder ~/trader --book qqqrange                         # also resume, sell
+```
+
+- **Orders.** `"orders": "shadow"` fills every order in the record at the price quoted at that moment and sends nothing. `"broker"` sends it to the account of the setup.
+- **Real money** needs `"account": {"real": {"number": "..."}}` with the number of your account, and `--real-money` at the start. You can lose it all, also through an error in this program.
+- **Limits** of a book, changed under `"limits"`: `most_held` (1 = what the book is worth), `daily_loss_percent` (3: then it is sold out and paused), `orders_a_day` (200).
+- **Record.** Everything is written to `record.jsonl` before it is acted on, and what is held follows from that file, so the program can be stopped and started at any moment. When the broker holds something else than the books, nothing new is opened in that stock.
+- **Prices.** With Alpaca's free plan the last 16 minutes come from one exchange alone (`"prices": "free"`); with the paid plan from all (`"paid"`).
+- **Only for the day.** Orders go to the market, and everything is given back two minutes before the close. While the program is not running, nothing protects what is held.
+
+A strategy of your own needs `on_position` (what is really held) and a line in `Rule` (`trader/src/calls.rs`).
 
 ## Tests
 
